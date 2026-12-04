@@ -1,0 +1,6 @@
+{
+  "name": "NexusAI",
+  "description": "Autonomous Multi-Agent AI Research Intelligence Platform with real web search, claim verification, critique loops, and citation-backed report generation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
