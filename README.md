@@ -81,7 +81,9 @@ Add actual test results and screenshots from your completed test runs here. Do n
 
 👥 Team
 
+Team Name : Team Cerebra
 Project: NexusAI — Autonomous Multi-Agent Research Intelligence Platform
+Team Code : HK-RJ7UMK
 
 Team Members:
 
