@@ -1,9 +1,34 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
 import { getServerConfig, isVercelRuntime } from '../config/env.ts';
+
+interface SqlitePreparedStatement {
+  run(...params: unknown[]): { changes: number | bigint };
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
+}
+
+interface SqliteDatabaseLike {
+  exec(sql: string): void;
+  prepare(sql: string): SqlitePreparedStatement;
+  close(): void;
+}
+
+type SqliteDatabaseSyncCtor = new (
+  dbPath: string,
+  options?: { readOnly?: boolean }
+) => SqliteDatabaseLike;
+
+let cachedSqliteCtor: SqliteDatabaseSyncCtor | null = null;
+
+async function loadSqliteDatabaseSync(): Promise<SqliteDatabaseSyncCtor> {
+  if (cachedSqliteCtor) return cachedSqliteCtor;
+  const mod = await import('node:sqlite');
+  cachedSqliteCtor = mod.DatabaseSync as unknown as SqliteDatabaseSyncCtor;
+  return cachedSqliteCtor;
+}
 import {
   normalizeLegacyAgentStatus,
   normalizeLegacySessionStatus,
@@ -260,7 +285,9 @@ function buildNewSession(params: {
 
 class SqliteSessionStore implements DurableSessionStore {
   readonly backend = 'sqlite' as const;
-  private db: DatabaseSync | null = null;
+  private db: SqliteDatabaseLike | null = null;
+  private memoryFallback: InMemorySessionStore | null = null;
+  private memoryFallbackReason: string | null = null;
   private readonly dbPath: string;
   private readonly legacyJsonPath: string;
   private initialized = false;
@@ -268,30 +295,21 @@ class SqliteSessionStore implements DurableSessionStore {
 
   constructor(dbPath?: string, legacyJsonPath?: string) {
     const cfg = getServerConfig();
-    const resolvedPath =
-      dbPath ||
-      cfg.nexusDbPath ||
-      path.resolve(process.cwd(), 'data', 'nexusai.db');
+    const resolvedPath = dbPath || cfg.effectiveSqliteDbPath;
     this.dbPath = path.resolve(resolvedPath);
     this.legacyJsonPath =
       legacyJsonPath !== undefined
         ? legacyJsonPath
         : dbPath
           ? path.join(path.dirname(this.dbPath), 'sessions.json')
-          : path.resolve(process.cwd(), 'data', 'sessions.json');
+          : isVercelRuntime()
+            ? ''
+            : path.resolve(process.cwd(), 'data', 'sessions.json');
   }
 
-  private getDb(): DatabaseSync {
+  private getDb(): SqliteDatabaseLike {
     if (!this.db) {
-      const dir = path.dirname(this.dbPath);
-      if (!fs.existsSync(dir)) {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      this.db = new DatabaseSync(this.dbPath);
-      this.db.exec('PRAGMA journal_mode = WAL;');
-      this.db.exec('PRAGMA synchronous = FULL;');
-      this.db.exec('PRAGMA busy_timeout = 5000;');
-      this.db.exec('PRAGMA foreign_keys = ON;');
+      throw new Error('SQLite session store is not initialized.');
     }
     return this.db;
   }
@@ -301,6 +319,32 @@ class SqliteSessionStore implements DurableSessionStore {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
+      try {
+        const DatabaseSyncCtor = await loadSqliteDatabaseSync();
+        const dir = path.dirname(this.dbPath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        const instance = new DatabaseSyncCtor(this.dbPath);
+        instance.exec('PRAGMA journal_mode = WAL;');
+        instance.exec('PRAGMA synchronous = FULL;');
+        instance.exec('PRAGMA busy_timeout = 5000;');
+        instance.exec('PRAGMA foreign_keys = ON;');
+        this.db = instance;
+      } catch (err) {
+        if (!isVercelRuntime()) {
+          throw err;
+        }
+        // Extreme Vercel safety net when DATABASE_URL is absent AND node:sqlite or /tmp is unavailable
+        this.memoryFallbackReason = redactDatabaseError(err);
+        this.memoryFallback = new InMemorySessionStore();
+        console.warn(
+          `[NexusAI storage] SQLite unavailable on serverless runtime (${this.memoryFallbackReason}); using bounded in-memory session store until DATABASE_URL is configured.`
+        );
+        this.initialized = true;
+        return;
+      }
+
       const db = this.getDb();
 
       db.exec(`
@@ -364,7 +408,7 @@ class SqliteSessionStore implements DurableSessionStore {
   }
 
   private async migrateLegacyJsonIfNeeded(): Promise<void> {
-    if (!fs.existsSync(this.legacyJsonPath)) return;
+    if (!this.legacyJsonPath || !fs.existsSync(this.legacyJsonPath)) return;
     const db = this.getDb();
     const countRow = db.prepare('SELECT COUNT(*) as cnt FROM research_sessions').get() as {
       cnt: number;
@@ -452,11 +496,15 @@ class SqliteSessionStore implements DurableSessionStore {
   }
 
   async close(): Promise<void> {
+    if (this.memoryFallback) {
+      await this.memoryFallback.close();
+      this.memoryFallback = null;
+    }
     if (this.db) {
       this.db.close();
       this.db = null;
-      this.initialized = false;
     }
+    this.initialized = false;
   }
 
   async createSession(params: {
@@ -466,6 +514,7 @@ class SqliteSessionStore implements DurableSessionStore {
     maxCycles: number;
   }): Promise<ResearchSession> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.createSession(params);
     const session = buildNewSession(params);
     this.upsertSessionSync(session);
     return session;
@@ -473,6 +522,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async getById(id: string): Promise<ResearchSession | undefined> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.getById(id);
     const row = this.getDb()
       .prepare('SELECT session_json FROM research_sessions WHERE id = ?')
       .get(id) as { session_json: string } | undefined;
@@ -482,6 +532,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async getByRunId(runId: string): Promise<ResearchSession | undefined> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.getByRunId(runId);
     const row = this.getDb()
       .prepare('SELECT session_json FROM research_sessions WHERE research_run_id = ?')
       .get(runId) as { session_json: string } | undefined;
@@ -491,6 +542,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async listAll(query?: string): Promise<ResearchSession[]> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.listAll(query);
     const rows = this.getDb()
       .prepare('SELECT session_json FROM research_sessions ORDER BY created_at DESC')
       .all() as Array<{ session_json: string }>;
@@ -513,6 +565,7 @@ class SqliteSessionStore implements DurableSessionStore {
     updater: (session: ResearchSession) => void
   ): Promise<ResearchSession | undefined> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.updateSession(id, updater);
     const db = this.getDb();
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -537,6 +590,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async acquireLease(sessionId: string, workerId: string, leaseTtlMs: number): Promise<boolean> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.acquireLease(sessionId, workerId, leaseTtlMs);
     const db = this.getDb();
     const now = new Date();
     const nowIso = now.toISOString();
@@ -586,6 +640,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async renewLease(sessionId: string, workerId: string, leaseTtlMs: number): Promise<boolean> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.renewLease(sessionId, workerId, leaseTtlMs);
     const db = this.getDb();
     const now = new Date();
     const nowIso = now.toISOString();
@@ -618,6 +673,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async releaseLease(sessionId: string, workerId: string): Promise<void> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.releaseLease(sessionId, workerId);
     const db = this.getDb();
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -644,6 +700,7 @@ class SqliteSessionStore implements DurableSessionStore {
     input: StageCheckpointInput<K>
   ): Promise<{ applied: boolean; session: ResearchSession | undefined }> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.saveStageCheckpoint(input);
     const db = this.getDb();
     const nowIso = new Date().toISOString();
 
@@ -759,6 +816,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async recoverInterruptedSessions(): Promise<ResearchSession[]> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.recoverInterruptedSessions();
     const db = this.getDb();
     const nowIso = new Date().toISOString();
     const recovered: ResearchSession[] = [];
@@ -791,6 +849,7 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async deleteById(id: string): Promise<boolean> {
     await this.init();
+    if (this.memoryFallback) return this.memoryFallback.deleteById(id);
     const result = this.getDb()
       .prepare('DELETE FROM research_sessions WHERE id = ?')
       .run(id);
@@ -806,6 +865,9 @@ class SqliteSessionStore implements DurableSessionStore {
     const start = Date.now();
     try {
       await this.init();
+      if (this.memoryFallback) {
+        return this.memoryFallback.checkHealth();
+      }
       this.getDb().prepare('SELECT 1 AS ok').get();
       return { ok: true, backend: 'sqlite', latencyMs: Date.now() - start };
     } catch (err) {
@@ -819,6 +881,212 @@ class SqliteSessionStore implements DurableSessionStore {
   }
 }
 
+function resolvePoolSslOption(connectionString: string): pg.PoolConfig['ssl'] {
+  if (/sslmode=disable/i.test(connectionString)) return undefined;
+  if (/localhost|127\.0\.0\.1/i.test(connectionString)) return undefined;
+  if (!/sslmode=/i.test(connectionString) && isVercelRuntime()) {
+    return { rejectUnauthorized: false };
+  }
+  return undefined;
+}
+
+function isTransientPgFailure(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '').toUpperCase()
+      : '';
+  return (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === '57P01' ||
+    code === '57P02' ||
+    code === '57P03' ||
+    code === '08003' ||
+    code === '08006' ||
+    msg.includes('connection terminated') ||
+    msg.includes('timeout expired') ||
+    msg.includes('socket hang up') ||
+    msg.includes('the database system is starting up')
+  );
+}
+
+async function withPgRetry<T>(operation: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts && isTransientPgFailure(err)) {
+        await new Promise((r) => setTimeout(r, 250 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+class InMemorySessionStore implements DurableSessionStore {
+  readonly backend = 'sqlite' as const;
+  private sessions = new Map<string, ResearchSession>();
+
+  async init(): Promise<void> {}
+  async close(): Promise<void> {
+    this.sessions.clear();
+  }
+  async createSession(params: {
+    question: string;
+    depth: ResearchDepth;
+    mode: ResearchMode;
+    maxCycles: number;
+  }): Promise<ResearchSession> {
+    const s = buildNewSession(params);
+    this.sessions.set(s.id, structuredClone(s));
+    return s;
+  }
+  async getById(id: string): Promise<ResearchSession | undefined> {
+    const s = this.sessions.get(id);
+    return s ? normalizeSessionRecord(structuredClone(s)) : undefined;
+  }
+  async getByRunId(runId: string): Promise<ResearchSession | undefined> {
+    for (const s of this.sessions.values()) {
+      if (s.researchRunId === runId) {
+        return normalizeSessionRecord(structuredClone(s));
+      }
+    }
+    return undefined;
+  }
+  async listAll(query?: string): Promise<ResearchSession[]> {
+    const all = Array.from(this.sessions.values())
+      .map((s) => normalizeSessionRecord(structuredClone(s)))
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    if (!query || !query.trim()) return all;
+    const q = query.trim().toLowerCase();
+    return all.filter(
+      (s) =>
+        s.question.toLowerCase().includes(q) ||
+        (s.report?.title || '').toLowerCase().includes(q) ||
+        (s.report?.executiveSummary || '').toLowerCase().includes(q) ||
+        s.researchRunId.toLowerCase().includes(q)
+    );
+  }
+  async updateSession(
+    id: string,
+    updater: (session: ResearchSession) => void
+  ): Promise<ResearchSession | undefined> {
+    const existing = this.sessions.get(id);
+    if (!existing) return undefined;
+    const next = normalizeSessionRecord(structuredClone(existing));
+    updater(next);
+    next.updatedAt = new Date().toISOString();
+    this.sessions.set(id, next);
+    return structuredClone(next);
+  }
+  async acquireLease(sessionId: string, workerId: string, leaseTtlMs: number): Promise<boolean> {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) return false;
+    if (
+      existing.status === 'COMPLETED' ||
+      existing.status === 'COMPLETED_WITH_WARNINGS' ||
+      existing.status === 'CANCELLED'
+    ) {
+      return false;
+    }
+    const now = new Date();
+    const nowIso = now.toISOString();
+    if (existing.leaseOwner && existing.leaseExpiresAt && existing.leaseExpiresAt > nowIso) {
+      return false;
+    }
+    existing.leaseOwner = workerId;
+    existing.leaseExpiresAt = new Date(now.getTime() + leaseTtlMs).toISOString();
+    existing.heartbeatAt = nowIso;
+    existing.updatedAt = nowIso;
+    return true;
+  }
+  async renewLease(sessionId: string, workerId: string, leaseTtlMs: number): Promise<boolean> {
+    const existing = this.sessions.get(sessionId);
+    if (!existing || existing.leaseOwner !== workerId || existing.status === 'CANCELLED') return false;
+    const now = new Date();
+    existing.leaseExpiresAt = new Date(now.getTime() + leaseTtlMs).toISOString();
+    existing.heartbeatAt = now.toISOString();
+    return true;
+  }
+  async releaseLease(sessionId: string, workerId: string): Promise<void> {
+    const existing = this.sessions.get(sessionId);
+    if (existing && existing.leaseOwner === workerId) {
+      existing.leaseOwner = null;
+      existing.leaseExpiresAt = null;
+      existing.updatedAt = new Date().toISOString();
+    }
+  }
+  async saveStageCheckpoint<K extends AgentId>(
+    input: StageCheckpointInput<K>
+  ): Promise<{ applied: boolean; session: ResearchSession | undefined }> {
+    const raw = this.sessions.get(input.sessionId);
+    if (!raw) return { applied: false, session: undefined };
+    const session = normalizeSessionRecord(structuredClone(raw));
+    if (session.researchRunId !== input.researchRunId) return { applied: false, session };
+    if (session.status === 'CANCELLED' && input.status !== 'CANCELLED') {
+      return { applied: false, session };
+    }
+    const currentAgentState = session.agents[input.agentId];
+    const alreadyCompleted =
+      currentAgentState.cycle === input.cycle &&
+      TERMINAL_AGENT_SUCCESS_STATES.has(currentAgentState.status) &&
+      currentAgentState.executionId === input.executionId &&
+      currentAgentState.output !== null;
+    if (alreadyCompleted && input.status !== 'QUEUED') {
+      return { applied: false, session };
+    }
+    Object.assign(currentAgentState, {
+      executionId: input.executionId,
+      status: input.status,
+      progress: input.progress,
+      currentTask: input.currentTask,
+      startedAt: input.startedAt,
+      completedAt: input.completedAt,
+      durationMs: input.durationMs,
+      cycle: input.cycle,
+      retryCount: input.retryCount,
+      lastCheckpoint: input.checkpointLabel ?? currentAgentState.lastCheckpoint,
+      error: input.error ?? null,
+      errorCategory: input.errorCategory ?? null,
+      ...(input.output !== undefined ? { output: input.output } : {}),
+    });
+    if (input.applySessionArtifact) input.applySessionArtifact(session);
+    if (input.nextStage !== undefined) session.currentStage = input.nextStage;
+    if (input.nextAgent !== undefined) session.currentAgent = input.nextAgent;
+    if (input.checkpointLabel) session.lastCheckpoint = input.checkpointLabel;
+    session.updatedAt = new Date().toISOString();
+    this.sessions.set(session.id, session);
+    return { applied: true, session: structuredClone(session) };
+  }
+  async recoverInterruptedSessions(): Promise<ResearchSession[]> {
+    const nowIso = new Date().toISOString();
+    const recovered: ResearchSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (applyInterruptionRecovery(s, nowIso) && s.status === 'PAUSED') {
+        recovered.push(structuredClone(s));
+      }
+    }
+    return recovered;
+  }
+  async deleteById(id: string): Promise<boolean> {
+    return this.sessions.delete(id);
+  }
+  async checkHealth(): Promise<{ ok: boolean; backend: 'sqlite' | 'postgres'; latencyMs: number; error?: string }> {
+    return {
+      ok: true,
+      backend: 'sqlite',
+      latencyMs: 0,
+      error: 'Using volatile in-memory storage fallback; configure DATABASE_URL for persistent storage.',
+    };
+  }
+}
+
 class PostgresSessionStore implements DurableSessionStore {
   readonly backend = 'postgres' as const;
   private pool: pg.Pool;
@@ -828,16 +1096,18 @@ class PostgresSessionStore implements DurableSessionStore {
 
   constructor(databaseUrl: string, databaseUrlUnpooled?: string) {
     this.databaseUrlUnpooled = databaseUrlUnpooled;
+    const ssl = resolvePoolSslOption(databaseUrl);
     this.pool = new Pool({
       connectionString: databaseUrl,
       max: isVercelRuntime() ? 5 : 10,
       idleTimeoutMillis: isVercelRuntime() ? 10000 : 30000,
       connectionTimeoutMillis: 15000,
       keepAlive: true,
+      ...(ssl ? { ssl } : {}),
     });
     // Neon computes suspend after 5 minutes of inactivity; absorb idle socket drops cleanly.
     this.pool.on('error', (err) => {
-      console.warn('PostgreSQL pool idle client warning:', err.message);
+      console.warn('PostgreSQL pool idle client warning:', redactDatabaseError(err));
     });
   }
 
@@ -845,7 +1115,7 @@ class PostgresSessionStore implements DurableSessionStore {
     if (this.initialized) return;
     if (this.initPromise) return this.initPromise;
 
-    this.initPromise = (async () => {
+    this.initPromise = withPgRetry(async () => {
       const ddlSql = `
         CREATE TABLE IF NOT EXISTS research_sessions (
           id TEXT PRIMARY KEY,
@@ -898,9 +1168,11 @@ class PostgresSessionStore implements DurableSessionStore {
 
       // Neon best practice: use direct unpooled connection for schema migrations when available.
       if (this.databaseUrlUnpooled) {
+        const unpooledSsl = resolvePoolSslOption(this.databaseUrlUnpooled);
         const migrationClient = new pg.Client({
           connectionString: this.databaseUrlUnpooled,
           connectionTimeoutMillis: 15000,
+          ...(unpooledSsl ? { ssl: unpooledSsl } : {}),
         });
         await migrationClient.connect();
         try {
@@ -914,7 +1186,7 @@ class PostgresSessionStore implements DurableSessionStore {
 
       await this.migrateFromLocalSqliteIfNeeded();
       this.initialized = true;
-    })().finally(() => {
+    }).finally(() => {
       this.initPromise = null;
     });
 
@@ -922,9 +1194,10 @@ class PostgresSessionStore implements DurableSessionStore {
   }
 
   private async migrateFromLocalSqliteIfNeeded(): Promise<void> {
+    if (isVercelRuntime()) return;
     const cfg = getServerConfig();
     const sqlitePath = cfg.effectiveSqliteDbPath;
-    if (!fs.existsSync(sqlitePath)) return;
+    if (!sqlitePath || !fs.existsSync(sqlitePath)) return;
 
     const countRes = await this.pool.query<{ cnt: string }>(
       'SELECT COUNT(*)::text AS cnt FROM research_sessions'
@@ -932,9 +1205,10 @@ class PostgresSessionStore implements DurableSessionStore {
     const existingCount = Number.parseInt(countRes.rows[0]?.cnt || '0', 10);
     if (existingCount > 0) return;
 
-    let sqliteDb: DatabaseSync | null = null;
+    let sqliteDb: SqliteDatabaseLike | null = null;
     try {
-      sqliteDb = new DatabaseSync(sqlitePath, { readOnly: true });
+      const DatabaseSyncCtor = await loadSqliteDatabaseSync();
+      sqliteDb = new DatabaseSyncCtor(sqlitePath, { readOnly: true });
       const rows = sqliteDb
         .prepare('SELECT session_json FROM research_sessions ORDER BY created_at ASC')
         .all() as Array<{ session_json: string }>;
@@ -1037,20 +1311,24 @@ class PostgresSessionStore implements DurableSessionStore {
   }): Promise<ResearchSession> {
     await this.init();
     const session = buildNewSession(params);
-    const client = await this.pool.connect();
-    try {
-      await this.upsertSessionWithClient(client, session);
-      return session;
-    } finally {
-      client.release();
-    }
+    return withPgRetry(async () => {
+      const client = await this.pool.connect();
+      try {
+        await this.upsertSessionWithClient(client, session);
+        return session;
+      } finally {
+        client.release();
+      }
+    });
   }
 
   async getById(id: string): Promise<ResearchSession | undefined> {
     await this.init();
-    const res = await this.pool.query<{ session_json: string }>(
-      'SELECT session_json FROM research_sessions WHERE id = $1',
-      [id]
+    const res = await withPgRetry(() =>
+      this.pool.query<{ session_json: string }>(
+        'SELECT session_json FROM research_sessions WHERE id = $1',
+        [id]
+      )
     );
     if (!res.rows[0]) return undefined;
     return normalizeSessionRecord(JSON.parse(res.rows[0].session_json) as ResearchSession);
@@ -1058,9 +1336,11 @@ class PostgresSessionStore implements DurableSessionStore {
 
   async getByRunId(runId: string): Promise<ResearchSession | undefined> {
     await this.init();
-    const res = await this.pool.query<{ session_json: string }>(
-      'SELECT session_json FROM research_sessions WHERE research_run_id = $1',
-      [runId]
+    const res = await withPgRetry(() =>
+      this.pool.query<{ session_json: string }>(
+        'SELECT session_json FROM research_sessions WHERE research_run_id = $1',
+        [runId]
+      )
     );
     if (!res.rows[0]) return undefined;
     return normalizeSessionRecord(JSON.parse(res.rows[0].session_json) as ResearchSession);
@@ -1068,8 +1348,10 @@ class PostgresSessionStore implements DurableSessionStore {
 
   async listAll(query?: string): Promise<ResearchSession[]> {
     await this.init();
-    const res = await this.pool.query<{ session_json: string }>(
-      'SELECT session_json FROM research_sessions ORDER BY created_at DESC'
+    const res = await withPgRetry(() =>
+      this.pool.query<{ session_json: string }>(
+        'SELECT session_json FROM research_sessions ORDER BY created_at DESC'
+      )
     );
     const all = res.rows.map((r) =>
       normalizeSessionRecord(JSON.parse(r.session_json) as ResearchSession)
@@ -1390,7 +1672,9 @@ class PostgresSessionStore implements DurableSessionStore {
 
   async deleteById(id: string): Promise<boolean> {
     await this.init();
-    const res = await this.pool.query('DELETE FROM research_sessions WHERE id = $1', [id]);
+    const res = await withPgRetry(() =>
+      this.pool.query('DELETE FROM research_sessions WHERE id = $1', [id])
+    );
     return (res.rowCount ?? 0) > 0;
   }
 
@@ -1403,7 +1687,7 @@ class PostgresSessionStore implements DurableSessionStore {
     const start = Date.now();
     try {
       await this.init();
-      await this.pool.query('SELECT 1 AS ok');
+      await withPgRetry(() => this.pool.query('SELECT 1 AS ok'));
       return { ok: true, backend: 'postgres', latencyMs: Date.now() - start };
     } catch (err) {
       return {
@@ -1583,7 +1867,7 @@ export function createSessionStore(options?: {
   const dbUrl = options?.databaseUrl ?? cfg.databaseUrl;
   const dbUrlUnpooled = options?.databaseUrlUnpooled ?? cfg.databaseUrlUnpooled;
   if (dbUrl && !options?.dbPath) {
-    if (options?.disableSqliteFallback) {
+    if (options?.disableSqliteFallback || isVercelRuntime()) {
       return new PostgresSessionStore(dbUrl, dbUrlUnpooled || undefined);
     }
     return new ResilientSessionStore(

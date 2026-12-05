@@ -153,6 +153,9 @@ export function createServerApp(options: CreateServerAppOptions = {}): {
 
   app.use('/api', apiRateLimiter.middleware);
   app.use('/api', createResearchRouter(options.routerDeps));
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
 
   // Global JSON error fallback (catches malformed JSON body / payload size errors)
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {

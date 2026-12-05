@@ -20,6 +20,20 @@ function getApp() {
 }
 
 export default function handler(req: Request, res: Response) {
-  const app = getApp();
-  return app(req, res);
+  try {
+    // Ensure Vercel rewrite destinations consistently preserve /api/* routing for Express
+    if (typeof req.url === 'string' && !req.url.startsWith('/api')) {
+      req.url = `/api${req.url.startsWith('/') ? req.url : `/${req.url}`}`;
+    }
+    const app = getApp();
+    return app(req, res);
+  } catch (err) {
+    console.error('[NexusAI vercel handler fatal]', err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'Serverless API failed to initialize. Verify server environment configuration.',
+      });
+    }
+    return undefined;
+  }
 }

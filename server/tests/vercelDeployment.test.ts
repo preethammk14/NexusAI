@@ -351,3 +351,301 @@ test('Stale serverless lease (RUNNING with expired leaseExpiresAt) resumes clean
     tmp.cleanup();
   }
 });
+
+test('Quoted DATABASE_URL, POSTGRES_PRISMA_URL, and unsafe /var/task NEXUS_DB_PATH are sanitized cleanly on Vercel', () => {
+  const prevVercel = process.env.VERCEL;
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevPgUrl = process.env.POSTGRES_URL;
+  const prevPrismaUrl = process.env.POSTGRES_PRISMA_URL;
+  const prevNexusDb = process.env.NEXUS_DB_PATH;
+
+  try {
+    process.env.VERCEL = '1';
+    delete process.env.DATABASE_URL;
+    delete process.env.POSTGRES_URL;
+    process.env.POSTGRES_PRISMA_URL = '"postgres://user:pass@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require"';
+    process.env.NEXUS_DB_PATH = '/var/task/data/nexusai.db';
+
+    const cfg = getServerConfig();
+    assert.equal(cfg.persistenceBackend, 'postgres');
+    assert.equal(cfg.durableExternalDatabaseConfigured, true);
+    assert.equal(
+      cfg.databaseUrl,
+      'postgres://user:pass@ep-cool.us-east-2.aws.neon.tech/neondb?sslmode=require'
+    );
+    assert.ok(
+      cfg.effectiveSqliteDbPath.startsWith(path.resolve(os.tmpdir())),
+      `Expected /var/task NEXUS_DB_PATH remapped into tmpdir, got ${cfg.effectiveSqliteDbPath}`
+    );
+    assert.ok(
+      cfg.environmentWarnings.some((w) => /Remapped NEXUS_DB_PATH/i.test(w))
+    );
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+    if (prevPgUrl === undefined) delete process.env.POSTGRES_URL;
+    else process.env.POSTGRES_URL = prevPgUrl;
+    if (prevPrismaUrl === undefined) delete process.env.POSTGRES_PRISMA_URL;
+    else process.env.POSTGRES_PRISMA_URL = prevPrismaUrl;
+    if (prevNexusDb === undefined) delete process.env.NEXUS_DB_PATH;
+    else process.env.NEXUS_DB_PATH = prevNexusDb;
+  }
+});
+
+test('createSessionStore under VERCEL=1 without DATABASE_URL uses /tmp storage and never throws /var/task ENOENT', async () => {
+  const prevVercel = process.env.VERCEL;
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevPgUrl = process.env.POSTGRES_URL;
+  const prevPrismaUrl = process.env.POSTGRES_PRISMA_URL;
+  const prevNeonUrl = process.env.NEON_DATABASE_URL;
+  const prevNexusDb = process.env.NEXUS_DB_PATH;
+
+  process.env.VERCEL = '1';
+  delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_URL;
+  delete process.env.POSTGRES_PRISMA_URL;
+  delete process.env.NEON_DATABASE_URL;
+  delete process.env.NEXUS_DB_PATH;
+
+  const store = createSessionStore();
+  let createdId: string | null = null;
+  try {
+    const created = await store.createSession({
+      question: 'Verify Vercel tmpdir session creation without DATABASE_URL',
+      depth: 'quick',
+      mode: 'balanced',
+      maxCycles: 1,
+    });
+    createdId = created.id;
+    assert.equal(store.backend, 'sqlite');
+    const fetched = await store.getById(created.id);
+    assert.equal(fetched?.id, created.id);
+  } finally {
+    if (createdId) {
+      await store.deleteById(createdId).catch(() => undefined);
+    }
+    await store.close();
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = prevDbUrl;
+    if (prevPgUrl === undefined) delete process.env.POSTGRES_URL;
+    else process.env.POSTGRES_URL = prevPgUrl;
+    if (prevPrismaUrl === undefined) delete process.env.POSTGRES_PRISMA_URL;
+    else process.env.POSTGRES_PRISMA_URL = prevPrismaUrl;
+    if (prevNeonUrl === undefined) delete process.env.NEON_DATABASE_URL;
+    else process.env.NEON_DATABASE_URL = prevNeonUrl;
+    if (prevNexusDb === undefined) delete process.env.NEXUS_DB_PATH;
+    else process.env.NEXUS_DB_PATH = prevNexusDb;
+  }
+});
+
+test('api/index.ts normalizes rewritten non-/api paths and returns structured JSON 404 for unknown API routes', async () => {
+  const server = http.createServer((req, res) => {
+    void vercelHandler(req as never, res as never);
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const rewrittenRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(rewrittenRes.status, 200);
+    const rewrittenBody = (await rewrittenRes.json()) as Record<string, unknown>;
+    assert.equal(typeof rewrittenBody.persistenceBackend, 'string');
+
+    const notFoundRes = await fetch(`http://127.0.0.1:${port}/api/does-not-exist`);
+    assert.equal(notFoundRes.status, 404);
+    const notFoundBody = (await notFoundRes.json()) as { error?: string };
+    assert.equal(notFoundBody.error, 'API endpoint not found.');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Time-budgeted serverless handoff checkpoints completed stages and seamlessly continues remaining agents across workers', async () => {
+  const tmp = makeTempDir('nexusai-handoff-');
+  const store = createSessionStore({ dbPath: tmp.dbPath });
+  const executed: string[] = [];
+  let handoffCount = 0;
+
+  try {
+    const session = await store.createSession({
+      question: 'Multi-worker serverless checkpoint handoff integration check',
+      depth: 'quick',
+      mode: 'balanced',
+      maxCycles: 1,
+    });
+
+    const mockAgents = {
+      runPlannerAgent: async () => {
+        executed.push('planner');
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          objective: 'Objective',
+          scopeAndConstraints: 'Scope',
+          subQuestions: ['Q1'],
+          searchQueries: ['handoff test query'],
+          targetSourceTypes: ['Docs'],
+          subtasks: [{ id: 's1', title: 'Plan', assignedAgent: 'Planner Agent', rationale: 'Plan' }],
+        };
+      },
+      runResearchAgent: async () => {
+        executed.push('research');
+        return {
+          evidence: {
+            queriesExecuted: ['handoff test query'],
+            sources: [
+              {
+                id: 'src-1',
+                index: 1,
+                title: 'Source 1',
+                url: 'https://example.org/handoff',
+                domain: 'example.org',
+                publishedDate: '2026-01-01',
+                snippet: 'Verified snippet.',
+                queryUsed: 'handoff test query',
+                retrievalStatus: 'retrieved' as const,
+                provider: 'tavily' as const,
+              },
+            ],
+            extractedFacts: [
+              {
+                fact: 'Fact 1',
+                category: 'finding' as const,
+                sourceIndex: 1,
+                sourceUrl: 'https://example.org/handoff',
+                sourceTitle: 'Source 1',
+              },
+            ],
+            retrievalNotes: '1 source',
+          },
+          providersUsed: new Set(['tavily' as const]),
+        };
+      },
+      runAnalysisAgent: async () => {
+        executed.push('analysis');
+        return {
+          crossSourceComparisons: [
+            { topic: 'Topic', consensus: 'Aligned', divergences: 'None', sourceIndices: [1] },
+          ],
+          keyTrendsAndPatterns: ['Pattern'],
+          importantInsights: ['Insight 1'],
+          evidenceVsInterpretation: [],
+        };
+      },
+      runVerificationAgent: async () => {
+        executed.push('verification');
+        return {
+          claimChecks: [
+            {
+              claim: 'Fact 1',
+              verdict: 'Verified' as const,
+              rationale: 'Verified',
+              supportingSourceIndices: [1],
+              supportingSourceUrls: ['https://example.org/handoff'],
+              verificationProcess: 'Checked',
+            },
+          ],
+          contradictoryFindings: [],
+          flaggedUnreliableClaims: [],
+          urlChecks: [],
+          traceabilitySummary: 'Verified.',
+        };
+      },
+      runCriticAgent: async () => {
+        executed.push('critic');
+        return {
+          completenessAssessment: 'Sufficient' as const,
+          evidenceQualitySummary: 'Complete',
+          reasoningGaps: [],
+          missingInformation: [],
+          needsAdditionalResearch: false,
+          followUpQueries: [],
+          improvementSuggestions: [],
+        };
+      },
+      runReportAgent: async (p: Parameters<typeof runReportAgent>[0]) => {
+        executed.push('report');
+        return runReportAgent({
+          ...p,
+          generateJsonFn: async () =>
+            ({
+              title: 'Handoff Verified Report',
+              executiveSummary: 'Completed cleanly across serverless workers.',
+              methodology: 'Six-agent pipeline.',
+              keyFindings: [
+                {
+                  heading: 'Finding 1',
+                  summary: 'Verified fact.',
+                  supportingEvidence: 'Evidence [#1].',
+                  citationIndices: [1],
+                },
+              ],
+              technicalAnalysis: 'Technical notes.',
+              comparativeAnalysis: 'Comparative notes.',
+              supportingEvidenceOverview: 'Overview.',
+              contradictoryFindings: [],
+              uncertainties: [],
+              analysisAndInsights: ['Insight 1'],
+              verificationResultsSummary: '1 claim verified.',
+              limitations: ['Synthetic test fixture.'],
+              researchGaps: [],
+              criticalAssessment: 'Sound.',
+              conclusion: 'Done.',
+              recommendations: ['Continue monitoring.'],
+            }) as never,
+        });
+      },
+    };
+
+    // Worker 2 finishes any remaining stages without budget limit
+    const worker2 = createOrchestrator({
+      store,
+      agents: mockAgents,
+    });
+
+    // Worker 1 has a tiny 5ms budget so after Planner (~15ms), it cleanly checkpoints & hands off to Worker 2
+    const worker1 = createOrchestrator({
+      store,
+      agents: mockAgents,
+      invocationBudgetMs: 5,
+      onContinuationNeeded: async (sid) => {
+        handoffCount += 1;
+        await worker2.resumeSession(sid);
+      },
+    });
+
+    await worker1.startSession(session.id);
+
+    const start = Date.now();
+    let finalSession = await store.getById(session.id);
+    while (
+      Date.now() - start < 4000 &&
+      finalSession?.status !== 'COMPLETED' &&
+      finalSession?.status !== 'COMPLETED_WITH_WARNINGS'
+    ) {
+      await new Promise((r) => setTimeout(r, 25));
+      finalSession = await store.getById(session.id);
+    }
+
+    assert.equal(handoffCount, 1);
+    assert.equal(finalSession?.status, 'COMPLETED');
+    assert.deepEqual(executed, [
+      'planner',
+      'research',
+      'analysis',
+      'verification',
+      'critic',
+      'report',
+    ]);
+    assert.ok(finalSession?.report?.markdownReport.includes('Handoff Verified Report'));
+  } finally {
+    await store.close();
+    tmp.cleanup();
+  }
+});

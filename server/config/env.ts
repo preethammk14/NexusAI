@@ -12,12 +12,21 @@ if (fs.existsSync(envLocalPath)) {
 }
 
 export function isVercelRuntime(): boolean {
-  return process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+  return (
+    process.env.VERCEL === '1' ||
+    Boolean(process.env.VERCEL_ENV) ||
+    Boolean(process.env.VERCEL_URL) ||
+    Boolean(process.env.NOW_REGION)
+  );
+}
+
+function stripWrappingQuotes(raw: string | undefined): string {
+  return (raw || '').trim().replace(/^["']|["']$/g, '').trim();
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
+  const parsed = Number.parseInt(stripWrappingQuotes(raw), 10);
   if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
     return fallback;
   }
@@ -35,8 +44,8 @@ export function validateSqliteDbPath(raw: string | undefined): {
   path: string;
   warning?: string;
 } {
-  const trimmed = (raw || '').trim();
-  if (!trimmed || trimmed === '""' || trimmed === "''") {
+  const trimmed = stripWrappingQuotes(raw);
+  if (!trimmed) {
     return { path: '' };
   }
   // Reject database connection URLs accidentally pasted into NEXUS_DB_PATH
@@ -47,10 +56,22 @@ export function validateSqliteDbPath(raw: string | undefined): {
         'Ignoring NEXUS_DB_PATH because a URL/connection string was provided instead of a local SQLite file path; using default data/nexusai.db.',
     };
   }
+  if (isVercelRuntime()) {
+    const resolvedCandidate = path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(os.tmpdir(), 'nexusai-data', trimmed);
+    const tmpRoot = path.resolve(os.tmpdir());
+    if (!resolvedCandidate.startsWith(tmpRoot)) {
+      return {
+        path: path.join(tmpRoot, 'nexusai-data', path.basename(resolvedCandidate) || 'nexusai.db'),
+        warning:
+          'Remapped NEXUS_DB_PATH into writable /tmp/nexusai-data because Vercel deployment filesystems (/var/task) are read-only.',
+      };
+    }
+    return { path: resolvedCandidate };
+  }
   return {
-    path: isVercelRuntime() && !path.isAbsolute(trimmed)
-      ? path.resolve(os.tmpdir(), 'nexusai-data', trimmed)
-      : path.resolve(process.cwd(), trimmed),
+    path: path.resolve(process.cwd(), trimmed),
   };
 }
 
@@ -58,7 +79,7 @@ export function validatePostgresUrl(raw: string | undefined): {
   url: string;
   warning?: string;
 } {
-  const trimmed = (raw || '').trim();
+  const trimmed = stripWrappingQuotes(raw);
   if (!trimmed) {
     return { url: '' };
   }
@@ -80,11 +101,8 @@ export function resolveGeminiModels(): {
   geminiFallbackModel: string;
   warnings: string[];
 } {
-  const clean = (raw: string | undefined) =>
-    (raw || '').trim().replace(/^["']|["']$/g, '').trim();
-
   const warnings: string[] = [];
-  const rawPrimary = clean(process.env.GEMINI_PRIMARY_MODEL);
+  const rawPrimary = stripWrappingQuotes(process.env.GEMINI_PRIMARY_MODEL);
   let geminiPrimaryModel = rawPrimary || 'gemini-4-hydrogen';
   if (rawPrimary && DEPRECATED_GEMINI_MODEL_PATTERN.test(rawPrimary)) {
     warnings.push(
@@ -101,7 +119,7 @@ export function resolveGeminiModels(): {
       warnings,
     };
   }
-  const cleanedFallback = clean(rawFallback);
+  const cleanedFallback = stripWrappingQuotes(rawFallback);
   const disabledValues = new Set(['', 'none', 'off', 'disabled', 'false']);
   if (disabledValues.has(cleanedFallback.toLowerCase())) {
     return {
@@ -136,15 +154,21 @@ export interface StageTimeouts {
 }
 
 export function getServerConfig() {
-  const cleanSecret = (raw: string | undefined) =>
-    (raw || '').trim().replace(/^["']|["']$/g, '').trim();
-
-  const geminiApiKey = cleanSecret(process.env.GEMINI_API_KEY);
-  const tavilyApiKey = cleanSecret(process.env.TAVILY_API_KEY);
+  const vercel = isVercelRuntime();
+  const geminiApiKey = stripWrappingQuotes(process.env.GEMINI_API_KEY);
+  const tavilyApiKey = stripWrappingQuotes(process.env.TAVILY_API_KEY);
   const { geminiPrimaryModel, geminiFallbackModel, warnings: modelWarnings } = resolveGeminiModels();
-  const pgCheck = validatePostgresUrl(process.env.DATABASE_URL || process.env.POSTGRES_URL);
+  const pgCheck = validatePostgresUrl(
+    process.env.DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      process.env.POSTGRES_PRISMA_URL ||
+      process.env.NEON_DATABASE_URL
+  );
   const pgUnpooledCheck = validatePostgresUrl(
-    process.env.DATABASE_URL_UNPOOLED || process.env.POSTGRES_URL_NON_POOLING
+    process.env.DATABASE_URL_UNPOOLED ||
+      process.env.POSTGRES_URL_NON_POOLING ||
+      process.env.DATABASE_URL_DIRECT ||
+      process.env.NEON_DATABASE_URL_UNPOOLED
   );
   const sqliteCheck = validateSqliteDbPath(process.env.NEXUS_DB_PATH);
 
@@ -158,9 +182,9 @@ export function getServerConfig() {
   const nexusDbPath = sqliteCheck.path;
   const effectiveSqliteDbPath = nexusDbPath || getDefaultSqliteDbPath();
 
-  if (isVercelRuntime() && !databaseUrl) {
+  if (vercel && !databaseUrl) {
     environmentWarnings.push(
-      'Running on Vercel without DATABASE_URL; using ephemeral /tmp SQLite storage. Configure Neon/PostgreSQL DATABASE_URL for durable persistence across serverless invocations.'
+      'Running on Vercel without DATABASE_URL; using ephemeral /tmp storage. Configure pooled Neon/PostgreSQL DATABASE_URL in Vercel Environment Variables for durable persistence.'
     );
   }
 
@@ -174,7 +198,12 @@ export function getServerConfig() {
     tavilyApiKey === 'MY_TAVILY_API_KEY' ||
     tavilyApiKey.startsWith('YOUR_');
 
-  const agentTimeoutMs = parsePositiveInt(process.env.AGENT_TIMEOUT_MS, 90000, 15000, 180000);
+  const agentTimeoutMs = parsePositiveInt(
+    process.env.AGENT_TIMEOUT_MS,
+    vercel ? 42000 : 90000,
+    15000,
+    180000
+  );
   const autoRetryAttempts = parsePositiveInt(process.env.GEMINI_AUTO_RETRY_ATTEMPTS, 2, 0, 3);
   if (autoRetryAttempts === 0) {
     environmentWarnings.push(
@@ -182,40 +211,42 @@ export function getServerConfig() {
     );
   }
 
+  const capStageDefault = (ms: number, vercelCap: number) => (vercel ? Math.min(ms, vercelCap) : ms);
+
   const stageTimeouts: StageTimeouts = {
     planner: parsePositiveInt(
       process.env.GEMINI_PLANNER_TIMEOUT_MS,
-      Math.min(85000, Math.max(60000, Math.round(agentTimeoutMs * 0.8))),
+      capStageDefault(Math.min(85000, Math.max(60000, Math.round(agentTimeoutMs * 0.8))), 30000),
       10000,
       150000
     ),
     research: parsePositiveInt(
       process.env.GEMINI_RESEARCH_TIMEOUT_MS,
-      Math.min(80000, Math.max(55000, Math.round(agentTimeoutMs * 0.75))),
+      capStageDefault(Math.min(80000, Math.max(55000, Math.round(agentTimeoutMs * 0.75))), 36000),
       10000,
       150000
     ),
     analysis: parsePositiveInt(
       process.env.GEMINI_ANALYSIS_TIMEOUT_MS,
-      Math.min(70000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))),
+      capStageDefault(Math.min(70000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))), 36000),
       15000,
       150000
     ),
     verification: parsePositiveInt(
       process.env.GEMINI_VERIFICATION_TIMEOUT_MS,
-      Math.min(75000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))),
+      capStageDefault(Math.min(75000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))), 38000),
       15000,
       150000
     ),
     critic: parsePositiveInt(
       process.env.GEMINI_CRITIC_TIMEOUT_MS,
-      Math.min(70000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))),
+      capStageDefault(Math.min(70000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))), 34000),
       15000,
       150000
     ),
     report: parsePositiveInt(
       process.env.GEMINI_REPORT_TIMEOUT_MS,
-      Math.min(85000, Math.max(50000, Math.round(agentTimeoutMs * 0.95))),
+      capStageDefault(Math.min(85000, Math.max(50000, Math.round(agentTimeoutMs * 0.95))), 42000),
       15000,
       180000
     ),
@@ -223,6 +254,7 @@ export function getServerConfig() {
 
   return {
     port: parsePositiveInt(process.env.PORT, 3000, 1, 65535),
+    isVercel: vercel,
     geminiApiKey: isPlaceholderGemini ? '' : geminiApiKey,
     tavilyApiKey: isPlaceholderTavily ? '' : tavilyApiKey,
     geminiPrimaryModel,
@@ -245,7 +277,7 @@ export function getServerConfig() {
     stageTimeouts,
     researchRequestTimeoutMs: parsePositiveInt(
       process.env.RESEARCH_REQUEST_TIMEOUT_MS,
-      18000,
+      vercel ? 14000 : 18000,
       5000,
       45000
     ),

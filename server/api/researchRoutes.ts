@@ -5,7 +5,7 @@ import {
   type RequestHandler,
   type Response,
 } from 'express';
-import { getServerConfig } from '../config/env.ts';
+import { getServerConfig, isVercelRuntime } from '../config/env.ts';
 import {
   isDatabaseConnectionError,
   redactDatabaseError,
@@ -13,7 +13,11 @@ import {
   type DurableSessionStore,
 } from '../services/sessionStore.ts';
 import { scheduleBackgroundTask } from '../services/backgroundTask.ts';
-import { orchestrator, type ResearchOrchestrator } from '../orchestration/orchestrator.ts';
+import {
+  orchestrator,
+  verifyContinuationSignature,
+  type ResearchOrchestrator,
+} from '../orchestration/orchestrator.ts';
 import type {
   ResearchDepth,
   ResearchMode,
@@ -140,7 +144,9 @@ export interface ResearchRouterDeps {
   orch?: Pick<
     ResearchOrchestrator,
     'startSession' | 'resumeSession' | 'retrySession' | 'cancelSession' | 'runApprovedFollowUpCycle' | 'subscribe'
-  >;
+  > & {
+    hasActiveRun?: (sessionId: string) => boolean;
+  };
   mutationRateLimiter?: RateLimiterInstance;
   requestTimeoutMs?: number;
 }
@@ -360,7 +366,88 @@ export function createResearchRouter(deps: ResearchRouterDeps = {}): Router {
       if (!session) {
         return res.status(404).json({ error: 'Research session not found.' });
       }
+
+      // On serverless runtimes (or when explicitly requested), transparently recover stale leases
+      // or cleanly handed-off checkpoints during normal client polling without requiring user clicks.
+      const allowAutoResume =
+        (isVercelRuntime() && !deps.store) || req.query.autoResume === '1';
+      if (allowAutoResume) {
+        const cfg = getServerConfig();
+        const isRecoverableStatus =
+          session.status === 'QUEUED' ||
+          session.status === 'PENDING' ||
+          session.status === 'RUNNING' ||
+          session.status === 'RETRYING' ||
+          session.status === 'PAUSED';
+        const nowIso = new Date().toISOString();
+        const hasLiveLease =
+          Boolean(session.leaseOwner) &&
+          Boolean(session.leaseExpiresAt) &&
+          session.leaseExpiresAt! > nowIso;
+        const alreadyRunningHere = orch.hasActiveRun ? orch.hasActiveRun(id) : false;
+
+        if (
+          cfg.geminiConfigured &&
+          isRecoverableStatus &&
+          !hasLiveLease &&
+          !alreadyRunningHere &&
+          !inFlightSessionOps.has(`continue:${id}`)
+        ) {
+          inFlightSessionOps.add(`continue:${id}`);
+          const continueTask = Promise.resolve(orch.resumeSession(id))
+            .catch((err) => {
+              console.warn(`Auto-continuation trigger warning for ${id}:`, err);
+            })
+            .finally(() => {
+              inFlightSessionOps.delete(`continue:${id}`);
+            });
+          scheduleBackgroundTask(continueTask);
+        }
+      }
+
       return res.json({ session });
+    })
+  );
+
+  router.post(
+    '/sessions/:id/continue',
+    asyncHandler(async (req, res) => {
+      const { id } = req.params;
+      if (!UUID_REGEX.test(id)) {
+        return res.status(400).json({ error: 'Invalid session ID format.' });
+      }
+
+      const sigHeader = req.get('x-nexus-continue-sig');
+      const isSignedInternal = verifyContinuationSignature(id, sigHeader);
+      if (!isSignedInternal && !mutationRateLimiter.check(req, res)) {
+        return;
+      }
+
+      const cfg = getServerConfig();
+      if (!cfg.geminiConfigured) {
+        return res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured on the server.',
+        });
+      }
+
+      if (inFlightSessionOps.has(`continue:${id}`)) {
+        return res.status(409).json({ error: 'Continuation already in progress for this session.' });
+      }
+
+      inFlightSessionOps.add(`continue:${id}`);
+      try {
+        const updated = await orch.resumeSession(id);
+        if (!updated) {
+          return res.status(404).json({ error: 'Research session not found.' });
+        }
+        return res.status(202).json({ accepted: true, session: updated });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Unable to continue research session.';
+        const status = message.includes('not found') ? 404 : 409;
+        return res.status(status).json({ error: message });
+      } finally {
+        inFlightSessionOps.delete(`continue:${id}`);
+      }
     })
   );
 

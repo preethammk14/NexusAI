@@ -15,6 +15,7 @@ import {
   ORDERED_AGENT_IDS,
 } from './stateMachine.ts';
 import { deduplicateSearchQueries } from './researchContext.ts';
+import { getServerConfig, isVercelRuntime } from '../config/env.ts';
 import type { WebSearchProvider } from '../research/webSearch.ts';
 import type {
   AgentId,
@@ -23,6 +24,54 @@ import type {
   ResearchSession,
   ResearchStreamEvent,
 } from '../../src/types/research.ts';
+
+function getContinuationSecret(): string {
+  const cfg = getServerConfig();
+  return (
+    cfg.geminiApiKey ||
+    cfg.databaseUrl ||
+    process.env.VERCEL_DEPLOYMENT_ID ||
+    process.env.VERCEL_GIT_COMMIT_SHA ||
+    'nexusai-continuation-key'
+  );
+}
+
+export function signContinuationRequest(sessionId: string): string {
+  return crypto
+    .createHmac('sha256', getContinuationSecret())
+    .update(`continue:${sessionId}`)
+    .digest('hex');
+}
+
+export function verifyContinuationSignature(sessionId: string, provided: string | undefined): boolean {
+  if (!provided || typeof provided !== 'string') return false;
+  const expected = signContinuationRequest(sessionId);
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided.trim(), 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function deriveServerlessContinuationBaseUrl(): string | null {
+  const appUrl = process.env.APP_URL?.trim();
+  const candidates = [
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.trim()}` : '',
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL.trim()}` : '',
+    appUrl && appUrl !== 'MY_APP_URL' ? appUrl : '',
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed candidate
+    }
+  }
+  return null;
+}
 
 export interface OrchestratorAgents {
   runPlannerAgent: typeof runPlannerAgent;
@@ -47,6 +96,8 @@ export interface OrchestratorOptions {
   agents?: Partial<OrchestratorAgents>;
   leaseTtlMs?: number;
   heartbeatIntervalMs?: number;
+  invocationBudgetMs?: number;
+  onContinuationNeeded?: (sessionId: string) => Promise<void> | void;
 }
 
 function deriveFinalSessionStatus(session: ResearchSession): 'COMPLETED' | 'COMPLETED_WITH_WARNINGS' {
@@ -92,6 +143,8 @@ export class ResearchOrchestrator extends EventEmitter {
   private readonly workerId: string;
   private readonly leaseTtlMs: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly invocationBudgetMs: number;
+  private readonly onContinuationNeeded?: (sessionId: string) => Promise<void> | void;
   private readonly activeRuns = new Map<string, Promise<void>>();
   private readonly startingRuns = new Map<string, Promise<ResearchSession | undefined>>();
   private readonly cancelledSessions = new Set<string>();
@@ -99,11 +152,41 @@ export class ResearchOrchestrator extends EventEmitter {
 
   constructor(options: OrchestratorOptions = {}) {
     super();
+    const vercel = isVercelRuntime();
     this.store = options.store ?? sessionStore;
     this.agents = { ...DEFAULT_AGENTS, ...(options.agents || {}) };
     this.workerId = crypto.randomUUID();
-    this.leaseTtlMs = options.leaseTtlMs ?? 45000;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 5000;
+    this.leaseTtlMs = options.leaseTtlMs ?? (vercel ? 25000 : 45000);
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? (vercel ? 4000 : 5000);
+    this.invocationBudgetMs = options.invocationBudgetMs ?? (vercel ? 42000 : Number.POSITIVE_INFINITY);
+    this.onContinuationNeeded = options.onContinuationNeeded;
+  }
+
+  hasActiveRun(sessionId: string): boolean {
+    return this.activeRuns.has(sessionId) || this.startingRuns.has(sessionId);
+  }
+
+  private async triggerContinuation(sessionId: string): Promise<void> {
+    if (this.onContinuationNeeded) {
+      await this.onContinuationNeeded(sessionId);
+      return;
+    }
+    const baseUrl = deriveServerlessContinuationBaseUrl();
+    if (!baseUrl) return;
+    const sig = signContinuationRequest(sessionId);
+    const dispatch = fetch(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/continue`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-nexus-continue-sig': sig,
+      },
+      body: JSON.stringify({ checkpointHandoff: true }),
+    })
+      .then(() => undefined)
+      .catch((err) => {
+        console.warn(`Continuation webhook failed for ${sessionId} (client poll will auto-resume):`, err);
+      });
+    scheduleBackgroundTask(dispatch);
   }
 
   subscribe(sessionId: string, listener: (event: ResearchStreamEvent) => void): () => void {
@@ -575,6 +658,39 @@ export class ResearchOrchestrator extends EventEmitter {
 
       this.emitEvent(sessionId, { type: 'session_snapshot', session: runningState });
       const researchRunId = runningState.researchRunId;
+      const invocationStartedAt = Date.now();
+
+      const handoffIfBudgetExceeded = async (
+        nextStage: PipelineStage,
+        nextAgent: AgentId
+      ): Promise<boolean> => {
+        if (
+          !Number.isFinite(this.invocationBudgetMs) ||
+          Date.now() - invocationStartedAt < this.invocationBudgetMs
+        ) {
+          return false;
+        }
+        const handoff = await this.store.updateSession(sessionId, (s) => {
+          if (s.status === 'CANCELLED') return;
+          s.status = 'RETRYING';
+          s.currentStage = nextStage;
+          s.currentAgent = nextAgent;
+          s.leaseOwner = null;
+          s.leaseExpiresAt = null;
+          s.errorMessage = null;
+          s.errorCategory = null;
+          s.lastCheckpoint = `handoff:${nextStage}:cycle-${s.currentCycle}`;
+          if (s.agents[nextAgent].status === 'QUEUED') {
+            s.agents[nextAgent].currentTask =
+              'Checkpoint saved — continuing automatically in fresh serverless worker';
+          }
+        });
+        if (handoff && handoff.status !== 'CANCELLED') {
+          this.emitEvent(sessionId, { type: 'session_snapshot', session: handoff });
+          await this.triggerContinuation(sessionId);
+        }
+        return true;
+      };
 
       // STAGE 1: PLANNER AGENT (Skip if checkpoint already completed)
       let plan = runningState.plan;
@@ -625,6 +741,7 @@ export class ResearchOrchestrator extends EventEmitter {
 
         let evidence = snapshot.evidence;
         if (!isAgentCompletedForCycle(snapshot, 'research', cycle) || !evidence) {
+          if (await handoffIfBudgetExceeded('research', 'research')) return;
           evidence = await this.runAgentStep({
             sessionId,
             researchRunId,
@@ -685,6 +802,7 @@ export class ResearchOrchestrator extends EventEmitter {
 
         let analysis = snapshot.analysis;
         if (!isAgentCompletedForCycle(snapshot, 'analysis', cycle) || !analysis) {
+          if (await handoffIfBudgetExceeded('analysis', 'analysis')) return;
           analysis = await this.runAgentStep({
             sessionId,
             researchRunId,
@@ -736,6 +854,7 @@ export class ResearchOrchestrator extends EventEmitter {
 
         let verification = snapshot.verification;
         if (!isAgentCompletedForCycle(snapshot, 'verification', cycle) || !verification) {
+          if (await handoffIfBudgetExceeded('verification', 'verification')) return;
           verification = await this.runAgentStep({
             sessionId,
             researchRunId,
@@ -797,6 +916,7 @@ export class ResearchOrchestrator extends EventEmitter {
         let critic = snapshot.critic;
         const criticAlreadyDone = isAgentCompletedForCycle(snapshot, 'critic', cycle) && Boolean(critic);
         if (!criticAlreadyDone) {
+          if (await handoffIfBudgetExceeded('critic', 'critic')) return;
           critic = await this.runAgentStep({
             sessionId,
             researchRunId,
@@ -908,6 +1028,7 @@ export class ResearchOrchestrator extends EventEmitter {
       }
 
       if (!isAgentCompletedForCycle(readyState, 'report', cycle) || !readyState.report) {
+        if (await handoffIfBudgetExceeded('report', 'report')) return;
         await this.runAgentStep({
           sessionId,
           researchRunId,

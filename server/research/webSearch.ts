@@ -3,7 +3,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { ThinkingLevel } from '@google/genai';
-import { getServerConfig } from '../config/env.ts';
+import { getServerConfig, isVercelRuntime } from '../config/env.ts';
 import {
   CancellationError,
   classifyErrorCategory,
@@ -613,7 +613,8 @@ async function searchWithGoogleGrounding(
     throw new CancellationError();
   }
   const ai = getGeminiClient();
-  const groundingTimeoutMs = Math.min(timeoutMs, 22000);
+  const vercel = isVercelRuntime();
+  const groundingTimeoutMs = Math.min(timeoutMs, vercel ? 14000 : 18000);
 
   const cfg = getServerConfig();
   const primaryModel = cfg.geminiPrimaryModel || GEMINI_PRIMARY_MODEL;
@@ -621,10 +622,12 @@ async function searchWithGoogleGrounding(
     cfg.geminiFallbackModel && cfg.geminiFallbackModel !== primaryModel
       ? cfg.geminiFallbackModel
       : '';
-  const maxGroundingAttempts = Math.min(
-    4,
-    Math.max(fallbackModel ? 2 : 1, 1 + cfg.autoRetryAttempts)
-  );
+  const maxGroundingAttempts = vercel
+    ? fallbackModel
+      ? 2
+      : 1
+    : Math.min(3, Math.max(fallbackModel ? 2 : 1, 1 + cfg.autoRetryAttempts));
+  const groundingDeadlineAt = Date.now() + groundingTimeoutMs * 2 + 2500;
 
   const response = await withRetry(
     async (attempt) => {
@@ -689,7 +692,7 @@ async function searchWithGoogleGrounding(
     maxGroundingAttempts,
     800,
     undefined,
-    { signal }
+    { signal, deadlineAt: groundingDeadlineAt, minRemainingForRetryMs: 3500 }
   );
 
   const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
@@ -1221,7 +1224,7 @@ async function fetchUrlWithSafeRedirects(params: {
  */
 export async function checkSourceUrlsAccessibility(
   sources: SourceDocument[],
-  timeoutMs = 3500,
+  timeoutMs = isVercelRuntime() ? 2500 : 3500,
   fetchFn: typeof fetch = fetch,
   options?: { lookupFn?: DnsLookupFn; maxRedirects?: number; signal?: AbortSignal }
 ): Promise<UrlCheckResult[]> {
