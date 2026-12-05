@@ -102,9 +102,9 @@ Team Members:
 
 Demo Video: [https://www.youtube.com/watch?v=JeFKL9Mw3P8]
 
-GitHub Repository: https://github.com/preethammk14/NexusAI
+GitHub Repository: [https://github.com/preethammk14/NexusAI]
 
-Live Deployment: [Insert deployed URL if available]
+Live Deployment: [https://nexus-ai-preet19.vercel.app]
 
 🏆 Hackathon
 
