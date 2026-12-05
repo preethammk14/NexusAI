@@ -100,7 +100,7 @@ Team Members:
 
 🎥 Project Demonstration
 
-Demo Video: [Insert public demo video link]
+Demo Video: [https://www.youtube.com/watch?v=JeFKL9Mw3P8]
 
 GitHub Repository: https://github.com/preethammk14/NexusAI
 
