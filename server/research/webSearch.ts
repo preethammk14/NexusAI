@@ -621,7 +621,10 @@ async function searchWithGoogleGrounding(
     cfg.geminiFallbackModel && cfg.geminiFallbackModel !== primaryModel
       ? cfg.geminiFallbackModel
       : '';
-  const maxGroundingAttempts = Math.min(4, Math.max(1, 1 + cfg.autoRetryAttempts));
+  const maxGroundingAttempts = Math.min(
+    4,
+    Math.max(fallbackModel ? 2 : 1, 1 + cfg.autoRetryAttempts)
+  );
 
   const response = await withRetry(
     async (attempt) => {
@@ -632,7 +635,7 @@ async function searchWithGoogleGrounding(
       const model = useFallback ? fallbackModel : primaryModel;
       const controller = new AbortController();
       const unlinkParent = linkAbortSignal(signal, controller);
-      const abortTimer = setTimeout(() => controller.abort(), groundingTimeoutMs);
+      const abortTimer = setTimeout(() => controller.abort(), groundingTimeoutMs + 100);
       try {
         return await withTimeout(
           ai.models.generateContent({
@@ -661,9 +664,26 @@ async function searchWithGoogleGrounding(
           'Web search grounding',
           signal
         );
+      } catch (groundingErr) {
+        if (signal?.aborted || isCancellationError(groundingErr)) {
+          throw new CancellationError();
+        }
+        const rawMsg = (groundingErr instanceof Error ? groundingErr.message : String(groundingErr)).toLowerCase();
+        if (
+          (groundingErr instanceof Error && groundingErr.name === 'AbortError') ||
+          rawMsg.includes('operation was aborted')
+        ) {
+          throw new Error(
+            `Web search grounding exceeded the ${Math.max(1, Math.round(groundingTimeoutMs / 1000))}s execution timeout.`
+          );
+        }
+        throw groundingErr;
       } finally {
         clearTimeout(abortTimer);
         unlinkParent();
+        if (!controller.signal.aborted) {
+          controller.abort();
+        }
       }
     },
     maxGroundingAttempts,

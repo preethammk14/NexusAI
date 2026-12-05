@@ -56,6 +56,20 @@ export function isAllowedCorsOrigin(
     }
   }
 
+  const vercelOrigins = [
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : undefined,
+  ]
+    .map((candidate) => normalizeOrigin(candidate))
+    .filter((candidate): candidate is string => Boolean(candidate));
+
+  if (vercelOrigins.includes(normalizedOrigin)) {
+    return true;
+  }
+
   if (process.env.NODE_ENV !== 'production') {
     if (
       normalizedOrigin === 'http://localhost:3000' ||

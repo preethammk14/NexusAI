@@ -87,6 +87,7 @@ export function ResearchResults({
   const sectionLinks = [
     { id: 'sec-summary', label: 'Executive Summary' },
     { id: 'sec-methodology', label: 'Methodology' },
+    { id: 'sec-contributions', label: 'Agent Contributions' },
     { id: 'sec-findings', label: 'Key Findings' },
     ...(report.technicalAnalysis ? [{ id: 'sec-technical', label: 'Technical Analysis' }] : []),
     { id: 'sec-comparative', label: 'Comparative Analysis' },
@@ -303,6 +304,72 @@ export function ResearchResults({
             <p className="text-sm leading-relaxed text-slate-300 print-text-muted max-w-[75ch]">
               {report.methodology}
             </p>
+          </section>
+
+          {/* 3. Individual Agent Contributions */}
+          <section id="sec-contributions" className="space-y-4 scroll-mt-24">
+            <h2 className="font-display text-xl font-semibold text-slate-100 print-text-dark">
+              Individual Agent Contributions
+            </h2>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {[
+                {
+                  name: '01. Planner Agent',
+                  durationMs: session.agents.planner.durationMs,
+                  detail: session.plan
+                    ? `${session.plan.subQuestions.length} sub-questions · ${session.plan.searchQueries.length} queries · ${session.plan.objective}`
+                    : session.agents.planner.currentTask,
+                },
+                {
+                  name: '02. Research Agent',
+                  durationMs: session.agents.research.durationMs,
+                  detail: evidence
+                    ? `${evidence.sources.length} sources · ${evidence.extractedFacts.length} facts · ${evidence.queriesExecuted.length} queries executed`
+                    : session.agents.research.currentTask,
+                },
+                {
+                  name: '03. Analysis Agent',
+                  durationMs: session.agents.analysis.durationMs,
+                  detail: analysis
+                    ? `${analysis.importantInsights.length} insights · ${analysis.crossSourceComparisons.length} cross-source comparisons`
+                    : session.agents.analysis.currentTask,
+                },
+                {
+                  name: '04. Verification Agent',
+                  durationMs: session.agents.verification.durationMs,
+                  detail: verification
+                    ? `${verification.claimChecks.length} claims audited · ${verification.contradictoryFindings.length} contradictions evaluated`
+                    : session.agents.verification.currentTask,
+                },
+                {
+                  name: '05. Critic Agent',
+                  durationMs: session.agents.critic.durationMs,
+                  detail: critic
+                    ? `${critic.completenessAssessment} verdict · ${critic.reasoningGaps.length} gaps · ${critic.improvementSuggestions.length} recommendations`
+                    : session.agents.critic.currentTask,
+                },
+                {
+                  name: '06. Report Generator Agent',
+                  durationMs: session.agents.report.durationMs,
+                  detail: `${report.references.length} verified references · Confidence: ${report.confidenceLevel ?? 'Moderate'}`,
+                },
+              ].map((item) => (
+                <div
+                  key={item.name}
+                  className="rounded-lg border border-slate-800/80 bg-[#060913]/65 p-3.5 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-200 print-text-dark">{item.name}</span>
+                    {item.durationMs !== null && (
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        {(item.durationMs / 1000).toFixed(1)}s
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-slate-400 print-text-muted leading-relaxed">{item.detail}</p>
+                </div>
+              ))}
+            </div>
           </section>
 
           {/* 3. Key Research Findings */}

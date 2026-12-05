@@ -12,6 +12,7 @@ import {
   sessionStore,
   type DurableSessionStore,
 } from '../services/sessionStore.ts';
+import { scheduleBackgroundTask } from '../services/backgroundTask.ts';
 import { orchestrator, type ResearchOrchestrator } from '../orchestration/orchestrator.ts';
 import type {
   ResearchDepth,
@@ -312,7 +313,7 @@ export function createResearchRouter(deps: ResearchRouterDeps = {}): Router {
       }
 
       // Launch asynchronous durable multi-agent orchestration without holding HTTP request open
-      void orch.startSession(session.id).catch(async (err) => {
+      const startRunPromise = orch.startSession(session.id).catch(async (err) => {
         console.error(`Orchestrator start failure for ${session.id}:`, err);
         try {
           await store.updateSession(session.id, (s) => {
@@ -327,6 +328,7 @@ export function createResearchRouter(deps: ResearchRouterDeps = {}): Router {
           console.error(`Failed to mark session ${session.id} as FAILED:`, updateErr);
         }
       });
+      scheduleBackgroundTask(startRunPromise);
 
       return res.status(201).json({ session });
     })
@@ -583,9 +585,10 @@ export function createResearchRouter(deps: ResearchRouterDeps = {}): Router {
               .slice(0, 3)
           : undefined;
 
-        void orch.runApprovedFollowUpCycle(id, rawQueries).catch((err) => {
+        const followUpPromise = orch.runApprovedFollowUpCycle(id, rawQueries).catch((err) => {
           console.error(`Refinement error for ${id}:`, err);
         });
+        scheduleBackgroundTask(followUpPromise);
 
         return res.status(202).json({ accepted: true, sessionId: id });
       } finally {

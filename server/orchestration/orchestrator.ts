@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { EventEmitter } from 'events';
+import { scheduleBackgroundTask } from '../services/backgroundTask.ts';
 import { sessionStore, type DurableSessionStore } from '../services/sessionStore.ts';
 import { runPlannerAgent } from '../agents/plannerAgent.ts';
 import { runResearchAgent } from '../agents/researchAgent.ts';
@@ -122,7 +123,7 @@ export class ResearchOrchestrator extends EventEmitter {
     const recovered = await this.store.recoverInterruptedSessions();
     for (const session of recovered) {
       // Resume incomplete sessions asynchronously without blocking HTTP startup
-      void this.resumeSession(session.id);
+      scheduleBackgroundTask(this.resumeSession(session.id).catch(() => undefined));
     }
     return recovered;
   }
@@ -147,6 +148,7 @@ export class ResearchOrchestrator extends EventEmitter {
       startedAt: null,
       completedAt: null,
       durationMs: null,
+      retryCount: 0,
       error: null,
       errorCategory: null,
       ...(clearOutput ? { output: null } : {}),
@@ -216,6 +218,7 @@ export class ResearchOrchestrator extends EventEmitter {
     }
 
     let retrySaveQueue: Promise<void> = Promise.resolve();
+    let progressQueue: Promise<void> = Promise.resolve();
     let stepFinished = false;
 
     try {
@@ -227,37 +230,45 @@ export class ResearchOrchestrator extends EventEmitter {
       } = await params.execute({
         signal: params.signal,
         reportProgress: async (progress: number, task: string) => {
-          if (stepFinished || params.signal.aborted || (await this.isCancelled(params.sessionId))) {
-            return;
-          }
-          const stepUpdate = await this.store.saveStageCheckpoint({
-            sessionId: params.sessionId,
-            researchRunId: params.researchRunId,
-            executionId,
-            agentId: params.agentId,
-            cycle: params.cycle,
-            status: 'RUNNING',
-            progress: Math.max(12, Math.min(95, progress)),
-            currentTask: task,
-            startedAt,
-            completedAt: null,
-            durationMs: null,
-            retryCount: stageRetries,
-            error: null,
-            nextStage: params.agentId,
-            nextAgent: params.agentId,
-          });
-          if (stepUpdate.applied && stepUpdate.session) {
-            this.emitEvent(params.sessionId, {
-              type: 'agent_update',
-              sessionId: params.sessionId,
-              agentId: params.agentId,
-              state: stepUpdate.session.agents[params.agentId],
-              currentCycle: stepUpdate.session.currentCycle,
-              currentStage: stepUpdate.session.currentStage,
-              lastCheckpoint: stepUpdate.session.lastCheckpoint,
-            });
-          }
+          progressQueue = progressQueue
+            .then(async () => {
+              if (stepFinished || params.signal.aborted || (await this.isCancelled(params.sessionId))) {
+                return;
+              }
+              if (stepFinished || params.signal.aborted) {
+                return;
+              }
+              const stepUpdate = await this.store.saveStageCheckpoint({
+                sessionId: params.sessionId,
+                researchRunId: params.researchRunId,
+                executionId,
+                agentId: params.agentId,
+                cycle: params.cycle,
+                status: 'RUNNING',
+                progress: Math.max(12, Math.min(95, progress)),
+                currentTask: task,
+                startedAt,
+                completedAt: null,
+                durationMs: null,
+                retryCount: stageRetries,
+                error: null,
+                nextStage: params.agentId,
+                nextAgent: params.agentId,
+              });
+              if (stepUpdate.applied && stepUpdate.session && !stepFinished) {
+                this.emitEvent(params.sessionId, {
+                  type: 'agent_update',
+                  sessionId: params.sessionId,
+                  agentId: params.agentId,
+                  state: stepUpdate.session.agents[params.agentId],
+                  currentCycle: stepUpdate.session.currentCycle,
+                  currentStage: stepUpdate.session.currentStage,
+                  lastCheckpoint: stepUpdate.session.lastCheckpoint,
+                });
+              }
+            })
+            .catch(() => {});
+          return progressQueue;
         },
         onRetry: (_attempt, error) => {
           if (stepFinished || params.signal.aborted) return;
@@ -303,7 +314,7 @@ export class ResearchOrchestrator extends EventEmitter {
       });
 
       stepFinished = true;
-      await retrySaveQueue;
+      await Promise.allSettled([retrySaveQueue, progressQueue]);
 
       if (params.signal.aborted || (await this.isCancelled(params.sessionId))) {
         throw new Error('Research execution was cancelled by user.');
@@ -352,7 +363,7 @@ export class ResearchOrchestrator extends EventEmitter {
       return result;
     } catch (error) {
       stepFinished = true;
-      await retrySaveQueue;
+      await Promise.allSettled([retrySaveQueue, progressQueue]);
       const wasCancelled =
         params.signal.aborted ||
         isCancellationError(error) ||
@@ -449,14 +460,24 @@ export class ResearchOrchestrator extends EventEmitter {
         s.status === 'PAUSED' ||
         s.status === 'CANCELLED' ||
         s.status === 'NEEDS_REVIEW' ||
-        s.status === 'QUEUED'
+        s.status === 'QUEUED' ||
+        s.status === 'RUNNING' ||
+        s.status === 'RETRYING'
       ) {
         s.status = 'RETRYING';
         s.retryCount += 1;
+        s.leaseOwner = null;
+        s.leaseExpiresAt = null;
         s.errorMessage = null;
         s.errorCategory = null;
         for (const id of ORDERED_AGENT_IDS) {
-          if (s.agents[id].status === 'FAILED' || s.agents[id].status === 'PAUSED' || s.agents[id].status === 'CANCELLED') {
+          if (
+            s.agents[id].status === 'FAILED' ||
+            s.agents[id].status === 'PAUSED' ||
+            s.agents[id].status === 'CANCELLED' ||
+            s.agents[id].status === 'RUNNING' ||
+            s.agents[id].status === 'RETRYING'
+          ) {
             s.agents[id].status = 'QUEUED';
             s.agents[id].error = null;
             s.agents[id].errorCategory = null;
@@ -470,7 +491,7 @@ export class ResearchOrchestrator extends EventEmitter {
       this.emitEvent(sessionId, { type: 'session_snapshot', session: updated });
     }
 
-    void this.executePipeline(sessionId);
+    scheduleBackgroundTask(this.executePipeline(sessionId));
     return updated;
   }
 
@@ -1038,7 +1059,7 @@ export class ResearchOrchestrator extends EventEmitter {
       this.emitEvent(sessionId, { type: 'session_snapshot', session: updated });
     }
 
-    void this.executePipeline(sessionId);
+    scheduleBackgroundTask(this.executePipeline(sessionId));
     return updated;
   }
 
@@ -1098,7 +1119,7 @@ export class ResearchOrchestrator extends EventEmitter {
       });
     }
 
-    void this.executePipeline(sessionId);
+    scheduleBackgroundTask(this.executePipeline(sessionId));
   }
 }
 

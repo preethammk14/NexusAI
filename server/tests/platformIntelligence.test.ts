@@ -1306,3 +1306,360 @@ test('High-impact domains, Analysis-vs-Verification disagreements, AbortSignal c
     tmp.cleanup();
   }
 });
+
+test('Regression: Analysis uses compact schema on simple queries, Orchestrator resets retryCount for Cycle 2, and Gemini falls back on upstream 504 / malformed JSON', async () => {
+  // 1) Analysis Agent simple query uses compact 5-field schema + compact prompt/systemInstruction
+  let capturedRequired: string[] = [];
+  let hasCompactPrompt = false;
+  let hasCompactSystem = false;
+
+  const simpleProfile = classifyResearchQuestion('What is the boiling point of ethanol?', 'quick', 'balanced');
+  const simplePlan: ResearchPlan = {
+    objective: 'Determine ethanol boiling point at 1 atm.',
+    scopeAndConstraints: 'Standard pressure.',
+    subQuestions: ['What is ethanol boiling point?'],
+    searchQueries: ['ethanol boiling point standard pressure'],
+    targetSourceTypes: ['NIST'],
+    subtasks: [{ id: 'st-1', title: 'Lookup constant', assignedAgent: 'Research Agent', rationale: 'Reference' }],
+    questionProfile: simpleProfile,
+  };
+  const simpleEvidence: CollectedEvidence = {
+    queriesExecuted: ['ethanol boiling point standard pressure'],
+    sources: [
+      {
+        id: 's1',
+        index: 1,
+        title: 'NIST Ethanol',
+        url: 'https://webbook.nist.gov/ethanol',
+        domain: 'webbook.nist.gov',
+        publishedDate: '2025-01-01',
+        snippet: 'Boiling point is 78.37 C at 1 atm.',
+        queryUsed: 'ethanol boiling point standard pressure',
+        retrievalStatus: 'retrieved',
+        provider: 'tavily',
+      },
+    ],
+    extractedFacts: [
+      {
+        fact: 'Ethanol boils at 78.37 C at 1 atm.',
+        category: 'statistic',
+        sourceIndex: 1,
+        sourceUrl: 'https://webbook.nist.gov/ethanol',
+        sourceTitle: 'NIST Ethanol',
+      },
+    ],
+    retrievalNotes: '1 source.',
+    partialExtractionUsed: false,
+  };
+
+  const compactAnalysis = await runAnalysisAgent({
+    question: 'What is the boiling point of ethanol?',
+    mode: 'balanced',
+    plan: simplePlan,
+    evidence: simpleEvidence,
+    generateJsonFn: (async (req: Parameters<typeof generateStructuredJson>[0]) => {
+      capturedRequired = ((req.responseSchema as { required?: string[] }).required || []).slice();
+      hasCompactPrompt = Boolean(req.compactPrompt && req.compactPrompt.length > 0);
+      hasCompactSystem = Boolean(req.compactSystemInstruction && req.compactSystemInstruction.length > 0);
+      return {
+        crossSourceComparisons: [
+          {
+            topic: 'Boiling point',
+            consensus: '78.37 C at 1 atm.',
+            divergences: 'None.',
+            sourceIndices: [1],
+          },
+        ],
+        keyTrendsAndPatterns: ['Standard physical constant.'],
+        importantInsights: ['Ethanol boils at 78.37 C at standard pressure.'],
+        uncertainties: [],
+        evidenceVsInterpretation: [
+          {
+            claim: 'Ethanol boils at 78.37 C',
+            observedEvidence: 'NIST measurement [#1].',
+            analyticalInterpretation: 'Direct physical constant.',
+            sourceIndices: [1],
+          },
+        ],
+      };
+    }) as unknown as NonNullable<Parameters<typeof runAnalysisAgent>[0]['generateJsonFn']>,
+  });
+
+  assert.equal(capturedRequired.length, 5);
+  assert.equal(capturedRequired.includes('technicalImplications'), false);
+  assert.equal(hasCompactPrompt, true);
+  assert.equal(hasCompactSystem, true);
+  assert.equal(compactAnalysis.importantInsights.length, 1);
+
+  // 2) Gemini cross-model fallback on upstream 504 DEADLINE_EXCEEDED and malformed JSON even with GEMINI_AUTO_RETRY_ATTEMPTS=0
+  const prevAutoRetry = process.env.GEMINI_AUTO_RETRY_ATTEMPTS;
+  const prevFallback = process.env.GEMINI_FALLBACK_MODEL;
+  process.env.GEMINI_AUTO_RETRY_ATTEMPTS = '0';
+  delete process.env.GEMINI_FALLBACK_MODEL;
+  try {
+    const modelsSeen504: string[] = [];
+    const recovered504 = await generateStructuredJson<{ ok: boolean }>({
+      label: 'Test 504 Fallback',
+      stage: 'planner',
+      baseDelayMs: 1,
+      systemInstruction: 'Return JSON',
+      prompt: 'Plan',
+      responseSchema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] },
+      generateContentFn: async (req) => {
+        modelsSeen504.push(req.model);
+        if (modelsSeen504.length === 1) {
+          throw new Error('504 DEADLINE_EXCEEDED: Deadline expired before operation could complete.');
+        }
+        return { text: '{"ok":true}' };
+      },
+    });
+    assert.deepEqual(recovered504, { ok: true });
+    assert.equal(modelsSeen504.length, 2);
+    assert.notEqual(modelsSeen504[0], modelsSeen504[1]);
+
+    const modelsSeenMalformed: string[] = [];
+    const recoveredMalformed = await generateStructuredJson<{ ok: boolean }>({
+      label: 'Test Malformed JSON Fallback',
+      stage: 'analysis',
+      baseDelayMs: 1,
+      systemInstruction: 'Return JSON',
+      prompt: 'Analyze',
+      responseSchema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] },
+      generateContentFn: async (req) => {
+        modelsSeenMalformed.push(req.model);
+        if (modelsSeenMalformed.length === 1) {
+          return { text: '{"broken": ' };
+        }
+        return { text: '{"ok":true}' };
+      },
+    });
+    assert.deepEqual(recoveredMalformed, { ok: true });
+    assert.equal(modelsSeenMalformed.length, 2);
+    assert.notEqual(modelsSeenMalformed[0], modelsSeenMalformed[1]);
+  } finally {
+    if (prevAutoRetry === undefined) delete process.env.GEMINI_AUTO_RETRY_ATTEMPTS;
+    else process.env.GEMINI_AUTO_RETRY_ATTEMPTS = prevAutoRetry;
+    if (prevFallback === undefined) delete process.env.GEMINI_FALLBACK_MODEL;
+    else process.env.GEMINI_FALLBACK_MODEL = prevFallback;
+  }
+
+  // 3) Orchestrator resets retryCount=0 at start of Cycle 2 so Cycle 2 stages start RUNNING cleanly
+  const tmp = makeTempDb();
+  const store = createSessionStore({ dbPath: tmp.dbPath });
+  const observedCycle2AnalysisStartStatus: string[] = [];
+  const observedCycle2AnalysisStartRetries: number[] = [];
+  let analysisRunIndex = 0;
+
+  try {
+    const orch = createOrchestrator({
+      store,
+      agents: {
+        runPlannerAgent: async () => simplePlan,
+        runResearchAgent: async () => ({
+          evidence: {
+            ...simpleEvidence,
+            sources: [
+              ...simpleEvidence.sources,
+              {
+                id: 's2',
+                index: 2,
+                title: 'PubChem Ethanol',
+                url: 'https://pubchem.ncbi.nlm.nih.gov/ethanol',
+                domain: 'pubchem.ncbi.nlm.nih.gov',
+                publishedDate: '2025-02-01',
+                snippet: 'Boiling point: 78.37 C.',
+                queryUsed: 'ethanol boiling point',
+                retrievalStatus: 'retrieved',
+                provider: 'tavily',
+              },
+            ],
+          },
+          providersUsed: new Set(['tavily']),
+        }),
+        runAnalysisAgent: async (p) => {
+          analysisRunIndex += 1;
+          if (analysisRunIndex === 1) {
+            p.onRetry?.(1, new Error('503 overloaded'), 5);
+          }
+          return compactAnalysis;
+        },
+        runVerificationAgent: async () => ({
+          claimChecks: [
+            {
+              claim: 'Ethanol boils at 78.37 C at 1 atm',
+              verdict: 'Verified',
+              rationale: 'Two independent domains confirm.',
+              supportingSourceIndices: [1, 2],
+              supportingSourceUrls: [
+                'https://webbook.nist.gov/ethanol',
+                'https://pubchem.ncbi.nlm.nih.gov/ethanol',
+              ],
+              verificationProcess: 'Checked retrieved evidence',
+            },
+          ],
+          contradictoryFindings: [],
+          flaggedUnreliableClaims: [],
+          traceabilitySummary: '1 verified claim.',
+        }),
+        runCriticAgent: async (p) => ({
+          completenessAssessment: p.currentCycle === 1 ? 'Needs Refinement' : 'Sufficient',
+          evidenceQualitySummary: 'Good coverage.',
+          sourceDiversityAssessment: '2 independent domains.',
+          unansweredSubQuestions: [],
+          criticalInconsistencies: [],
+          reasoningGaps: p.currentCycle === 1 ? ['Check IUPAC enthalpy reference'] : [],
+          missingInformation: [],
+          needsAdditionalResearch: p.currentCycle === 1,
+          followUpQueries: p.currentCycle === 1 ? ['ethanol boiling point IUPAC gold book 78.37 C'] : [],
+          improvementSuggestions: [],
+          finalQualityAssessment: 'Ready.',
+        }),
+        runReportAgent: async (p) => ({
+          title: 'Ethanol Boiling Point',
+          executiveSummary: '78.37 C at 1 atm.',
+          methodology: 'Multi-agent check.',
+          keyFindings: [
+            {
+              heading: 'Boiling Point',
+              summary: '78.37 C.',
+              supportingEvidence: 'NIST & PubChem.',
+              citationIndices: [1, 2],
+            },
+          ],
+          technicalAnalysis: 'Standard atmosphere.',
+          comparativeAnalysis: 'Aligned.',
+          supportingEvidenceOverview: '2 sources.',
+          contradictoryFindings: [],
+          uncertainties: [],
+          analysisAndInsights: p.analysis.importantInsights,
+          verificationResultsSummary: p.verification.traceabilitySummary,
+          limitations: [],
+          researchGaps: [],
+          criticalAssessment: 'Ready.',
+          conclusion: '78.37 C.',
+          recommendations: [],
+          references: p.evidence.sources.map((s) => ({
+            index: s.index,
+            title: s.title,
+            url: s.url,
+            domain: s.domain,
+            publishedDate: s.publishedDate,
+          })),
+          markdownReport: '# Ethanol Boiling Point',
+          generatedAt: new Date().toISOString(),
+        }),
+      },
+    });
+
+    const s = await store.createSession({
+      question: 'What is the boiling point of ethanol?',
+      depth: 'standard',
+      mode: 'balanced',
+      maxCycles: 2,
+    });
+
+    const unsub = orch.subscribe(s.id, (ev) => {
+      if (
+        ev.type === 'agent_update' &&
+        ev.agentId === 'analysis' &&
+        ev.currentCycle === 2 &&
+        ev.state.status !== 'COMPLETED'
+      ) {
+        observedCycle2AnalysisStartStatus.push(ev.state.status);
+        observedCycle2AnalysisStartRetries.push(ev.state.retryCount);
+      }
+    });
+
+    try {
+      await orch.startSession(s.id);
+    } finally {
+      unsub();
+    }
+
+    const done = await store.getById(s.id);
+    assert.equal(done?.status, 'COMPLETED');
+    assert.equal(done?.currentCycle, 2);
+    assert.ok(observedCycle2AnalysisStartStatus.length > 0);
+    assert.equal(observedCycle2AnalysisStartStatus[0], 'RUNNING', 'Cycle 2 Analysis must start cleanly as RUNNING rather than inheriting Cycle 1 RETRYING');
+    assert.equal(observedCycle2AnalysisStartRetries[0], 0, 'Cycle 2 Analysis retryCount must reset to 0');
+  } finally {
+    await store.close();
+    tmp.cleanup();
+  }
+});
+
+test('Regression: Non-user AbortError ("This operation was aborted") triggers fallback recovery cleanly on stage calls and never leaks raw DOMException warnings', async () => {
+  const prevAutoRetry = process.env.GEMINI_AUTO_RETRY_ATTEMPTS;
+  const prevFallback = process.env.GEMINI_FALLBACK_MODEL;
+  process.env.GEMINI_AUTO_RETRY_ATTEMPTS = '0';
+  delete process.env.GEMINI_FALLBACK_MODEL;
+
+  const origWarn = console.warn;
+  const warnMessages: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnMessages.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    const modelsSeen: string[] = [];
+    const recovered = await generateStructuredJson<{ ok: boolean }>({
+      label: 'Planner Agent',
+      stage: 'planner',
+      baseDelayMs: 1,
+      systemInstruction: 'Return JSON',
+      prompt: 'Plan',
+      responseSchema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] },
+      generateContentFn: async (req) => {
+        modelsSeen.push(req.model);
+        if (modelsSeen.length === 1) {
+          throw new DOMException('This operation was aborted', 'AbortError');
+        }
+        return { text: '{"ok":true}' };
+      },
+    });
+
+    assert.deepEqual(recovered, { ok: true });
+    assert.equal(modelsSeen.length, 2);
+    assert.notEqual(modelsSeen[0], modelsSeen[1]);
+    assert.equal(
+      warnMessages.some((m) => /This operation was aborted/i.test(m)),
+      false,
+      'Raw DOMException AbortError message must never be logged to console.warn'
+    );
+    assert.equal(
+      warnMessages.some((m) => /Gemini attempt 1\/1 failed/i.test(m)),
+      false,
+      'Recoverable Attempt 1/1 fallback must not emit false failure console.warn'
+    );
+
+    // User-triggered abort signal converts cleanly to CancellationError without retries
+    const userController = new AbortController();
+    let userAbortCalls = 0;
+    await assert.rejects(
+      () =>
+        generateStructuredJson<{ ok: boolean }>({
+          label: 'Planner Agent',
+          stage: 'planner',
+          signal: userController.signal,
+          systemInstruction: 'Return JSON',
+          prompt: 'Plan',
+          responseSchema: { type: 'OBJECT', properties: { ok: { type: 'BOOLEAN' } }, required: ['ok'] },
+          generateContentFn: async () => {
+            userAbortCalls += 1;
+            userController.abort();
+            throw new DOMException('This operation was aborted', 'AbortError');
+          },
+        }),
+      /cancelled by user/i
+    );
+    assert.equal(userAbortCalls, 1);
+  } finally {
+    console.warn = origWarn;
+    if (prevAutoRetry === undefined) delete process.env.GEMINI_AUTO_RETRY_ATTEMPTS;
+    else process.env.GEMINI_AUTO_RETRY_ATTEMPTS = prevAutoRetry;
+    if (prevFallback === undefined) delete process.env.GEMINI_FALLBACK_MODEL;
+    else process.env.GEMINI_FALLBACK_MODEL = prevFallback;
+  }
+});
+
+

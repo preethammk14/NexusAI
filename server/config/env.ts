@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import dotenv from 'dotenv';
 
@@ -8,6 +9,10 @@ dotenv.config({ override: false });
 const envLocalPath = path.resolve(process.cwd(), '.env.local');
 if (fs.existsSync(envLocalPath)) {
   dotenv.config({ path: envLocalPath, override: false });
+}
+
+export function isVercelRuntime(): boolean {
+  return process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -20,6 +25,9 @@ function parsePositiveInt(raw: string | undefined, fallback: number, min: number
 }
 
 export function getDefaultSqliteDbPath(): string {
+  if (isVercelRuntime()) {
+    return path.join(os.tmpdir(), 'nexusai-data', 'nexusai.db');
+  }
   return path.resolve(process.cwd(), 'data', 'nexusai.db');
 }
 
@@ -39,7 +47,11 @@ export function validateSqliteDbPath(raw: string | undefined): {
         'Ignoring NEXUS_DB_PATH because a URL/connection string was provided instead of a local SQLite file path; using default data/nexusai.db.',
     };
   }
-  return { path: path.resolve(process.cwd(), trimmed) };
+  return {
+    path: isVercelRuntime() && !path.isAbsolute(trimmed)
+      ? path.resolve(os.tmpdir(), 'nexusai-data', trimmed)
+      : path.resolve(process.cwd(), trimmed),
+  };
 }
 
 export function validatePostgresUrl(raw: string | undefined): {
@@ -56,7 +68,7 @@ export function validatePostgresUrl(raw: string | undefined): {
   return {
     url: '',
     warning:
-      'Ignoring DATABASE_URL because it does not use a postgres:// or postgresql:// scheme; falling back to local SQLite (data/nexusai.db).',
+      'Ignoring DATABASE_URL because it does not use a postgres:// or postgresql:// scheme; falling back to local SQLite.',
   };
 }
 
@@ -146,6 +158,12 @@ export function getServerConfig() {
   const nexusDbPath = sqliteCheck.path;
   const effectiveSqliteDbPath = nexusDbPath || getDefaultSqliteDbPath();
 
+  if (isVercelRuntime() && !databaseUrl) {
+    environmentWarnings.push(
+      'Running on Vercel without DATABASE_URL; using ephemeral /tmp SQLite storage. Configure Neon/PostgreSQL DATABASE_URL for durable persistence across serverless invocations.'
+    );
+  }
+
   const isPlaceholderGemini =
     !geminiApiKey ||
     geminiApiKey === 'MY_GEMINI_API_KEY' ||
@@ -185,7 +203,7 @@ export function getServerConfig() {
     ),
     verification: parsePositiveInt(
       process.env.GEMINI_VERIFICATION_TIMEOUT_MS,
-      Math.min(60000, Math.max(40000, Math.round(agentTimeoutMs * 0.75))),
+      Math.min(75000, Math.max(45000, Math.round(agentTimeoutMs * 0.85))),
       15000,
       150000
     ),

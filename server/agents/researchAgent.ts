@@ -238,25 +238,36 @@ Extract 6 to 10 concise verified facts referencing valid sourceIndex integers an
         },
       });
 
+      const VALID_CATEGORIES = new Set(['statistic', 'date', 'finding', 'definition', 'policy']);
+      const VALID_RELEVANCE = new Set(['high', 'medium', 'low']);
       const sourceByIndex = new Map<number, SourceDocument>(mergedSources.map((s) => [s.index, s]));
       for (const item of extraction.extractedFacts || []) {
+        if (!item || typeof item.fact !== 'string' || !item.fact.trim()) continue;
         const matched = sourceByIndex.get(item.sourceIndex);
         if (!matched) continue;
-        if (!matched.associatedSubQuestion && item.associatedSubQuestion) {
-          matched.associatedSubQuestion = item.associatedSubQuestion;
-          matched.relevance = item.relevance;
+        const safeSubQ =
+          typeof item.associatedSubQuestion === 'string' && item.associatedSubQuestion.trim()
+            ? item.associatedSubQuestion.trim()
+            : params.subQuestions?.[0] || 'Core research question';
+        const safeCategory = VALID_CATEGORIES.has(item.category) ? item.category : 'finding';
+        const safeRelevance = VALID_RELEVANCE.has(item.relevance) ? item.relevance : 'medium';
+        if (!matched.associatedSubQuestion && safeSubQ) {
+          matched.associatedSubQuestion = safeSubQ;
+          matched.relevance = safeRelevance;
         }
         validatedNewFacts.push({
-          fact: item.fact,
-          category: item.category,
+          fact: item.fact.trim(),
+          category: safeCategory,
           sourceIndex: matched.index,
           sourceUrl: matched.url,
           sourceTitle: matched.title,
-          associatedSubQuestion: item.associatedSubQuestion,
-          relevance: item.relevance,
+          associatedSubQuestion: safeSubQ,
+          relevance: safeRelevance,
         });
       }
-      retrievalNotes = extraction.retrievalNotes;
+      retrievalNotes =
+        (typeof extraction.retrievalNotes === 'string' ? extraction.retrievalNotes.trim() : '') ||
+        `Retrieved ${targetSources.length} verified sources.`;
 
       if (validatedNewFacts.length === 0) {
         partialExtractionUsed = true;

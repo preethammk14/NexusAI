@@ -3,7 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
-import { getServerConfig } from '../config/env.ts';
+import { getServerConfig, isVercelRuntime } from '../config/env.ts';
 import {
   normalizeLegacyAgentStatus,
   normalizeLegacySessionStatus,
@@ -264,6 +264,7 @@ class SqliteSessionStore implements DurableSessionStore {
   private readonly dbPath: string;
   private readonly legacyJsonPath: string;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(dbPath?: string, legacyJsonPath?: string) {
     const cfg = getServerConfig();
@@ -297,61 +298,69 @@ class SqliteSessionStore implements DurableSessionStore {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    const db = this.getDb();
+    if (this.initPromise) return this.initPromise;
 
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS research_sessions (
-        id TEXT PRIMARY KEY,
-        research_run_id TEXT NOT NULL,
-        question TEXT NOT NULL,
-        depth TEXT NOT NULL,
-        mode TEXT NOT NULL,
-        status TEXT NOT NULL,
-        current_stage TEXT NOT NULL,
-        current_agent TEXT,
-        current_cycle INTEGER NOT NULL,
-        max_cycles INTEGER NOT NULL,
-        retry_count INTEGER NOT NULL DEFAULT 0,
-        last_checkpoint TEXT,
-        search_provider_used TEXT,
-        error_message TEXT,
-        error_category TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        completed_at TEXT,
-        lease_owner TEXT,
-        lease_expires_at TEXT,
-        heartbeat_at TEXT,
-        session_json TEXT NOT NULL
-      );
+    this.initPromise = (async () => {
+      const db = this.getDb();
 
-      CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON research_sessions(created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_sessions_status ON research_sessions(status);
-      CREATE INDEX IF NOT EXISTS idx_sessions_run_id ON research_sessions(research_run_id);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS research_sessions (
+          id TEXT PRIMARY KEY,
+          research_run_id TEXT NOT NULL,
+          question TEXT NOT NULL,
+          depth TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          current_stage TEXT NOT NULL,
+          current_agent TEXT,
+          current_cycle INTEGER NOT NULL,
+          max_cycles INTEGER NOT NULL,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          last_checkpoint TEXT,
+          search_provider_used TEXT,
+          error_message TEXT,
+          error_category TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          heartbeat_at TEXT,
+          session_json TEXT NOT NULL
+        );
 
-      CREATE TABLE IF NOT EXISTS agent_stage_executions (
-        execution_id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL,
-        research_run_id TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        cycle INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        retry_count INTEGER NOT NULL DEFAULT 0,
-        started_at TEXT,
-        completed_at TEXT,
-        duration_ms INTEGER,
-        error TEXT,
-        error_category TEXT,
-        output_json TEXT,
-        updated_at TEXT NOT NULL,
-        FOREIGN KEY (session_id) REFERENCES research_sessions(id) ON DELETE CASCADE
-      );
+        CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON research_sessions(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_status ON research_sessions(status);
+        CREATE INDEX IF NOT EXISTS idx_sessions_run_id ON research_sessions(research_run_id);
 
-      CREATE INDEX IF NOT EXISTS idx_stage_session ON agent_stage_executions(session_id, cycle, agent_id);
-    `);
+        CREATE TABLE IF NOT EXISTS agent_stage_executions (
+          execution_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          research_run_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          cycle INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT,
+          completed_at TEXT,
+          duration_ms INTEGER,
+          error TEXT,
+          error_category TEXT,
+          output_json TEXT,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (session_id) REFERENCES research_sessions(id) ON DELETE CASCADE
+        );
 
-    await this.migrateLegacyJsonIfNeeded();
-    this.initialized = true;
+        CREATE INDEX IF NOT EXISTS idx_stage_session ON agent_stage_executions(session_id, cycle, agent_id);
+      `);
+
+      await this.migrateLegacyJsonIfNeeded();
+      this.initialized = true;
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
   }
 
   private async migrateLegacyJsonIfNeeded(): Promise<void> {
@@ -815,13 +824,14 @@ class PostgresSessionStore implements DurableSessionStore {
   private pool: pg.Pool;
   private readonly databaseUrlUnpooled?: string;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(databaseUrl: string, databaseUrlUnpooled?: string) {
     this.databaseUrlUnpooled = databaseUrlUnpooled;
     this.pool = new Pool({
       connectionString: databaseUrl,
-      max: 10,
-      idleTimeoutMillis: 30000,
+      max: isVercelRuntime() ? 5 : 10,
+      idleTimeoutMillis: isVercelRuntime() ? 10000 : 30000,
       connectionTimeoutMillis: 15000,
       keepAlive: true,
     });
@@ -833,74 +843,82 @@ class PostgresSessionStore implements DurableSessionStore {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    const ddlSql = `
-      CREATE TABLE IF NOT EXISTS research_sessions (
-        id TEXT PRIMARY KEY,
-        research_run_id TEXT NOT NULL,
-        question TEXT NOT NULL,
-        depth TEXT NOT NULL,
-        mode TEXT NOT NULL,
-        status TEXT NOT NULL,
-        current_stage TEXT NOT NULL,
-        current_agent TEXT,
-        current_cycle INTEGER NOT NULL,
-        max_cycles INTEGER NOT NULL,
-        retry_count INTEGER NOT NULL DEFAULT 0,
-        last_checkpoint TEXT,
-        search_provider_used TEXT,
-        error_message TEXT,
-        error_category TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        completed_at TEXT,
-        lease_owner TEXT,
-        lease_expires_at TEXT,
-        heartbeat_at TEXT,
-        session_json TEXT NOT NULL
-      );
+    if (this.initPromise) return this.initPromise;
 
-      CREATE INDEX IF NOT EXISTS idx_pg_sessions_created_at ON research_sessions(created_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_pg_sessions_status ON research_sessions(status);
-      CREATE INDEX IF NOT EXISTS idx_pg_sessions_run_id ON research_sessions(research_run_id);
+    this.initPromise = (async () => {
+      const ddlSql = `
+        CREATE TABLE IF NOT EXISTS research_sessions (
+          id TEXT PRIMARY KEY,
+          research_run_id TEXT NOT NULL,
+          question TEXT NOT NULL,
+          depth TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          status TEXT NOT NULL,
+          current_stage TEXT NOT NULL,
+          current_agent TEXT,
+          current_cycle INTEGER NOT NULL,
+          max_cycles INTEGER NOT NULL,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          last_checkpoint TEXT,
+          search_provider_used TEXT,
+          error_message TEXT,
+          error_category TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          completed_at TEXT,
+          lease_owner TEXT,
+          lease_expires_at TEXT,
+          heartbeat_at TEXT,
+          session_json TEXT NOT NULL
+        );
 
-      CREATE TABLE IF NOT EXISTS agent_stage_executions (
-        execution_id TEXT PRIMARY KEY,
-        session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
-        research_run_id TEXT NOT NULL,
-        agent_id TEXT NOT NULL,
-        cycle INTEGER NOT NULL,
-        status TEXT NOT NULL,
-        retry_count INTEGER NOT NULL DEFAULT 0,
-        started_at TEXT,
-        completed_at TEXT,
-        duration_ms INTEGER,
-        error TEXT,
-        error_category TEXT,
-        output_json TEXT,
-        updated_at TEXT NOT NULL
-      );
+        CREATE INDEX IF NOT EXISTS idx_pg_sessions_created_at ON research_sessions(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_pg_sessions_status ON research_sessions(status);
+        CREATE INDEX IF NOT EXISTS idx_pg_sessions_run_id ON research_sessions(research_run_id);
 
-      CREATE INDEX IF NOT EXISTS idx_pg_stage_session ON agent_stage_executions(session_id, cycle, agent_id);
-    `;
+        CREATE TABLE IF NOT EXISTS agent_stage_executions (
+          execution_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL REFERENCES research_sessions(id) ON DELETE CASCADE,
+          research_run_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL,
+          cycle INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT,
+          completed_at TEXT,
+          duration_ms INTEGER,
+          error TEXT,
+          error_category TEXT,
+          output_json TEXT,
+          updated_at TEXT NOT NULL
+        );
 
-    // Neon best practice: use direct unpooled connection for schema migrations when available.
-    if (this.databaseUrlUnpooled) {
-      const migrationClient = new pg.Client({
-        connectionString: this.databaseUrlUnpooled,
-        connectionTimeoutMillis: 15000,
-      });
-      await migrationClient.connect();
-      try {
-        await migrationClient.query(ddlSql);
-      } finally {
-        await migrationClient.end();
+        CREATE INDEX IF NOT EXISTS idx_pg_stage_session ON agent_stage_executions(session_id, cycle, agent_id);
+      `;
+
+      // Neon best practice: use direct unpooled connection for schema migrations when available.
+      if (this.databaseUrlUnpooled) {
+        const migrationClient = new pg.Client({
+          connectionString: this.databaseUrlUnpooled,
+          connectionTimeoutMillis: 15000,
+        });
+        await migrationClient.connect();
+        try {
+          await migrationClient.query(ddlSql);
+        } finally {
+          await migrationClient.end();
+        }
+      } else {
+        await this.pool.query(ddlSql);
       }
-    } else {
-      await this.pool.query(ddlSql);
-    }
 
-    await this.migrateFromLocalSqliteIfNeeded();
-    this.initialized = true;
+      await this.migrateFromLocalSqliteIfNeeded();
+      this.initialized = true;
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
   }
 
   private async migrateFromLocalSqliteIfNeeded(): Promise<void> {
@@ -1404,6 +1422,7 @@ export class ResilientSessionStore implements DurableSessionStore {
   private degradedToFallback = false;
   private fallbackReason: string | null = null;
   private loggedFallback = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(
     databaseUrl: string,
@@ -1455,15 +1474,23 @@ export class ResilientSessionStore implements DurableSessionStore {
       await this.fallback.init();
       return;
     }
-    try {
-      await this.primary.init();
-    } catch (err) {
-      if (isDatabaseConnectionError(err)) {
-        await this.activateFallback(err);
-        return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      try {
+        await this.primary.init();
+      } catch (err) {
+        if (isDatabaseConnectionError(err)) {
+          await this.activateFallback(err);
+          return;
+        }
+        throw err;
       }
-      throw err;
-    }
+    })().finally(() => {
+      this.initPromise = null;
+    });
+
+    return this.initPromise;
   }
 
   async close(): Promise<void> {

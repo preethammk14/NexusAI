@@ -68,6 +68,7 @@ function buildMarkdownReport(
     generatedAt: string;
     confidenceLevel: 'High' | 'Moderate' | 'Low';
     confidenceRationale: string;
+    agentContributions: string[];
   }
 ): string {
   const lines: string[] = [];
@@ -85,6 +86,11 @@ function buildMarkdownReport(
   lines.push('');
   lines.push('## Research Methodology');
   lines.push(body.methodology);
+  lines.push('');
+  lines.push('## Individual Agent Contributions');
+  for (const contribution of meta.agentContributions) {
+    lines.push(`- ${contribution}`);
+  }
   lines.push('');
   lines.push('## Research Findings');
   for (const finding of body.keyFindings) {
@@ -444,10 +450,15 @@ Generate the complete structured research report while qualifying unverified/par
     ],
   };
 
+  const isDeepOrComplexReport =
+    profile?.recommendedDepth === 'deep' ||
+    profile?.complexity === 'complex' ||
+    profile?.complexity === 'multi_part';
+
   const body = await generateJson<RawReportBody>({
     label: 'Report Generator Agent',
     stage: 'report',
-    thinkingLevel: isLeanSimpleReport ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+    thinkingLevel: isDeepOrComplexReport ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
     timeoutMs: params.timeoutMs,
     signal: params.signal,
     onRetry: params.onRetry,
@@ -472,12 +483,24 @@ Generate the complete structured research report while qualifying unverified/par
     throw new Error('Report Generator Agent returned an incomplete report structure.');
   }
 
-  const normalizedFindings = body.keyFindings.map((f) => ({
-    ...f,
-    citationIndices: Array.from(
-      new Set((f.citationIndices || []).filter((idx) => validIndices.has(idx)))
-    ),
-  }));
+  const normalizedFindings = body.keyFindings
+    .filter((f) => f && typeof f.heading === 'string' && f.heading.trim().length > 0)
+    .map((f) => ({
+      heading: f.heading.trim(),
+      summary: typeof f.summary === 'string' ? f.summary.trim() : '',
+      supportingEvidence: typeof f.supportingEvidence === 'string' ? f.supportingEvidence.trim() : '',
+      citationIndices: Array.from(
+        new Set(
+          (Array.isArray(f.citationIndices) ? f.citationIndices : []).filter((idx) =>
+            validIndices.has(idx)
+          )
+        )
+      ),
+    }));
+
+  if (normalizedFindings.length === 0) {
+    throw new Error('Report Generator Agent returned an incomplete report structure.');
+  }
 
   const contradictoryFindings = cleanStringArray(body.contradictoryFindings);
   // Guarantee every contradiction audited by Verification appears with both sides' supporting sources
@@ -657,6 +680,15 @@ Generate the complete structured research report while qualifying unverified/par
       params.critic.evidenceQualitySummary,
   };
 
+  const agentContributions = [
+    `**Planner Agent:** Defined objective ("${params.plan.objective}"), ${params.plan.subQuestions.length} sub-question(s), ${params.plan.searchQueries.length} search query/queries, and ${params.plan.subtasks.length} subtask(s).`,
+    `**Research Agent:** Executed ${params.evidence.queriesExecuted.length} search query/queries and collected ${params.evidence.sources.length} source(s) with ${params.evidence.extractedFacts.length} extracted fact(s).`,
+    `**Analysis Agent:** Synthesized ${params.analysis.importantInsights.length} key insight(s) and ${params.analysis.crossSourceComparisons.length} cross-source comparison(s).`,
+    `**Verification Agent:** Audited ${params.verification.claimChecks.length} claim(s) (${verifiedClaims.length} Verified, ${uncertainClaims.length} Partially Verified/Needs Review, ${unsupportedOrContradictedClaims.length} Contradicted/Unverifiable) and ${params.verification.contradictoryFindings.length} contradiction(s).`,
+    `**Critic Agent:** Issued "${params.critic.completenessAssessment}" quality verdict across ${params.cyclesExecuted} cycle(s), surfacing ${params.critic.reasoningGaps.length} reasoning gap(s) and ${params.critic.improvementSuggestions.length} actionable suggestion(s).`,
+    `**Report Generator Agent:** Compiled structured citation-linked report with ${references.length} verified reference(s) and overall confidence "${confidenceLevel}".`,
+  ];
+
   const markdownReport = buildMarkdownReport(normalizedBody, references, {
     question: params.question,
     depth: params.depth,
@@ -665,6 +697,7 @@ Generate the complete structured research report while qualifying unverified/par
     generatedAt,
     confidenceLevel,
     confidenceRationale,
+    agentContributions,
   });
 
   return {

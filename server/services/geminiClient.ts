@@ -60,6 +60,8 @@ export async function withTimeout<T>(
   label: string,
   signal?: AbortSignal
 ): Promise<T> {
+  // Ensure caller-passed promises never trigger Node unhandledRejection if timeout/abort fires first
+  promise.catch(() => {});
   if (signal?.aborted) {
     throw new CancellationError();
   }
@@ -215,6 +217,8 @@ export interface WithRetryOptions {
   deadlineAt?: number;
   minRemainingForRetryMs?: number;
   maxWaitMs?: number;
+  shouldRetry?: (error: unknown) => boolean;
+  suppressTerminalWarn?: boolean;
 }
 
 async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -262,9 +266,19 @@ export async function withRetry<T>(
       }
 
       const msg = redactSensitiveText(error instanceof Error ? error.message : String(error));
-      if (!isTransientModelError(error) || attempt === maxAttempts) {
-        console.warn(`Gemini attempt ${attempt}/${maxAttempts} failed: ${msg.slice(0, 220)}`);
-        throw formatGeminiError(error);
+      const allowedByCaller = options?.shouldRetry ? options.shouldRetry(error) : true;
+      if (!allowedByCaller || !isTransientModelError(error) || attempt === maxAttempts) {
+        const formatted = formatGeminiError(error);
+        if (!options?.suppressTerminalWarn) {
+          console.warn(
+            `Gemini attempt ${attempt}/${maxAttempts} failed: ${formatted.message.slice(0, 220)}`
+          );
+        } else {
+          console.log(
+            `[Gemini fallback] Attempt ${attempt}/${maxAttempts} triggered recovery: ${formatted.message.slice(0, 180)}`
+          );
+        }
+        throw formatted;
       }
       console.log(`[Gemini retry ${attempt}/${maxAttempts}] Transient issue: ${msg.slice(0, 180)}`);
 
@@ -487,7 +501,7 @@ export async function generateStructuredJson<T>(
   const baseDelayMs = params.baseDelayMs ?? 1200;
   const totalDeadlineMs =
     params.totalDeadlineMs ??
-    (maxAttempts === 1
+    (maxAttempts === 1 && (!fallbackModel || params.maxAttempts !== undefined)
       ? baseTimeoutMs + 4000
       : Math.max(baseTimeoutMs * 2 + 8000, cfg.agentTimeoutMs * 2));
   const deadlineAt = Date.now() + totalDeadlineMs;
@@ -499,6 +513,7 @@ export async function generateStructuredJson<T>(
 
   let timedOut = false;
   let overloaded = false;
+  let recoverablePrimaryFault = false;
   let lastAttemptModel: string | null = null;
   let lastRawError: unknown;
   const requestedThinkingLevel = params.thinkingLevel ?? ThinkingLevel.LOW;
@@ -515,7 +530,8 @@ export async function generateStructuredJson<T>(
     const attemptController = new AbortController();
     const onExternalAbort = () => attemptController.abort();
     params.signal?.addEventListener('abort', onExternalAbort, { once: true });
-    const abortTimer = setTimeout(() => attemptController.abort(), perAttemptTimeoutMs);
+    // Let withTimeout win the timeout race by 100ms so we surface a clear timeout error instead of raw DOMException AbortError, while still aborting the HTTP fetch right behind it.
+    const abortTimer = setTimeout(() => attemptController.abort(), perAttemptTimeoutMs + 100);
     const serverHttpTimeoutMs = Math.min(180000, Math.max(perAttemptTimeoutMs + 15000, 75000));
 
     try {
@@ -562,9 +578,22 @@ export async function generateStructuredJson<T>(
       }
 
       return rawText;
+    } catch (callErr) {
+      if (params.signal?.aborted || isCancellationError(callErr)) {
+        throw new CancellationError();
+      }
+      if (isAbortError(callErr)) {
+        throw new Error(
+          `${params.label} exceeded the ${Math.max(1, Math.round(perAttemptTimeoutMs / 1000))}s execution timeout.`
+        );
+      }
+      throw callErr;
     } finally {
       clearTimeout(abortTimer);
       params.signal?.removeEventListener('abort', onExternalAbort);
+      if (!attemptController.signal.aborted) {
+        attemptController.abort();
+      }
     }
   };
 
@@ -581,18 +610,34 @@ export async function generateStructuredJson<T>(
           throw lastRawError ?? new Error(`${params.label} exceeded the stage execution deadline.`);
         }
 
-        const perAttemptTimeoutMs = Math.min(baseTimeoutMs, remainingBudgetMs);
+        const primaryStallCapMs =
+          attempt === 1 &&
+          params.timeoutMs === undefined &&
+          Boolean(fallbackModel) &&
+          baseTimeoutMs >= 60000 &&
+          remainingBudgetMs >= 90000
+            ? params.stage === 'report'
+              ? 52000
+              : 45000
+            : baseTimeoutMs;
+        const perAttemptTimeoutMs = Math.min(primaryStallCapMs, remainingBudgetMs);
 
         let useFallback = false;
         if (fallbackModel) {
           if (attempt === 2) {
             useFallback =
-              overloaded || (timedOut && requestedThinkingLevel === ThinkingLevel.LOW);
+              overloaded ||
+              recoverablePrimaryFault ||
+              (timedOut && requestedThinkingLevel === ThinkingLevel.LOW);
           } else if (attempt >= 3) {
             if (lastAttemptModel === fallbackModel && timedOut && !overloaded) {
               useFallback = false;
             } else {
-              useFallback = timedOut || overloaded || lastAttemptModel === primaryModel;
+              useFallback =
+                timedOut ||
+                overloaded ||
+                recoverablePrimaryFault ||
+                lastAttemptModel === primaryModel;
             }
           }
         }
@@ -600,7 +645,7 @@ export async function generateStructuredJson<T>(
         const model = useFallback && fallbackModel ? fallbackModel : primaryModel;
         lastAttemptModel = model;
 
-        const isAdaptiveRetry = attempt > 1 && (timedOut || overloaded);
+        const isAdaptiveRetry = attempt > 1 && (timedOut || overloaded || recoverablePrimaryFault);
         const effectiveThinkingLevel = isAdaptiveRetry
           ? ThinkingLevel.LOW
           : requestedThinkingLevel;
@@ -650,6 +695,18 @@ export async function generateStructuredJson<T>(
           ) {
             overloaded = true;
           }
+          if (
+            msg.includes('deadline_exceeded') ||
+            msg.includes('deadline expired') ||
+            /\b(?:http\s*)?504\b/.test(msg) ||
+            msg.includes('empty response') ||
+            msg.includes('malformed structured json') ||
+            msg.includes('econnreset') ||
+            msg.includes('socket hang up') ||
+            msg.includes('fetch failed')
+          ) {
+            recoverablePrimaryFault = true;
+          }
           throw err;
         }
       },
@@ -660,21 +717,31 @@ export async function generateStructuredJson<T>(
         signal: params.signal,
         deadlineAt,
         minRemainingForRetryMs,
+        suppressTerminalWarn:
+          params.maxAttempts === undefined &&
+          maxAttempts === 1 &&
+          Boolean(fallbackModel),
       }
     );
   } catch (err) {
     // Even if autoRetryAttempts is set to 0 in host runtime env, guarantee automatic
-    // cross-model fallback when the primary model fails due to temporary overload (unless caller explicitly set maxAttempts: 1).
+    // cross-model fallback when the primary model fails due to temporary overload, upstream 504/network,
+    // malformed/empty JSON, or a stalled live stage call (unless caller explicitly set maxAttempts or timeoutMs).
+    const canStageTimeoutFallback = timedOut && params.timeoutMs === undefined && baseTimeoutMs >= 15000;
     const canOverloadFallback =
       params.maxAttempts === undefined &&
       maxAttempts === 1 &&
-      overloaded &&
+      (overloaded || recoverablePrimaryFault || canStageTimeoutFallback) &&
       Boolean(fallbackModel) &&
       lastAttemptModel === primaryModel &&
       !params.signal?.aborted &&
       !isCancellationError(err);
 
     if (!canOverloadFallback) {
+      if (params.maxAttempts === undefined && maxAttempts === 1 && Boolean(fallbackModel) && !isCancellationError(err)) {
+        const msg = redactSensitiveText(err instanceof Error ? err.message : String(err));
+        console.warn(`Gemini ${params.label} failed: ${msg.slice(0, 220)}`);
+      }
       throw err;
     }
 
@@ -684,16 +751,55 @@ export async function generateStructuredJson<T>(
     params.onRetry?.(1, err, waitMs);
     await sleepWithAbort(waitMs, params.signal);
 
-    const attemptTimeoutMs = Math.min(baseTimeoutMs, Math.max(1000, deadlineAt - Date.now()));
     try {
-      responseText = await runAttemptCall(
-        fallbackModel,
-        true,
-        ThinkingLevel.LOW,
-        params.compactPrompt || params.prompt,
-        params.compactSystemInstruction || params.systemInstruction,
-        params.compactResponseSchema || params.responseSchema,
-        attemptTimeoutMs
+      let consecutiveFallbackTimeouts = 0;
+      responseText = await withRetry(
+        async (fallbackAttempt) => {
+          const budgetLeft = deadlineAt - Date.now();
+          if (budgetLeft <= 50) {
+            throw err;
+          }
+          // Attempt 1 uses fallbackModel; Attempt 2 retries primaryModel (LOW + compact) in case fallback stalled or had 503; Attempt 3 uses fallbackModel.
+          const tryPrimaryCompact = fallbackAttempt === 2;
+          const targetModel = tryPrimaryCompact ? primaryModel : fallbackModel;
+          const isFallbackFlag = !tryPrimaryCompact;
+          const capMs =
+            fallbackAttempt === 1 && baseTimeoutMs >= 60000 && budgetLeft > 58000
+              ? 42000
+              : baseTimeoutMs;
+          const attemptTimeoutMs = Math.min(capMs, Math.max(1000, budgetLeft));
+          try {
+            return await runAttemptCall(
+              targetModel,
+              isFallbackFlag,
+              ThinkingLevel.LOW,
+              params.compactPrompt || params.prompt,
+              params.compactSystemInstruction || params.systemInstruction,
+              params.compactResponseSchema || params.responseSchema,
+              attemptTimeoutMs
+            );
+          } catch (attemptErr) {
+            const attemptMsg = (attemptErr instanceof Error ? attemptErr.message : String(attemptErr)).toLowerCase();
+            if (isAbortError(attemptErr) || attemptMsg.includes('execution timeout')) {
+              consecutiveFallbackTimeouts += 1;
+            } else {
+              consecutiveFallbackTimeouts = 0;
+            }
+            throw attemptErr;
+          }
+        },
+        3,
+        baseDelayMs,
+        (attempt, retryErr, retryDelayMs) => {
+          params.onRetry?.(attempt + 1, retryErr, retryDelayMs);
+        },
+        {
+          signal: params.signal,
+          deadlineAt,
+          maxWaitMs: 6000,
+          minRemainingForRetryMs: Math.min(minRemainingForRetryMs, Math.max(40, Math.round(baseTimeoutMs * 0.12))),
+          shouldRetry: () => consecutiveFallbackTimeouts < 2,
+        }
       );
     } catch (fallbackErr) {
       throw formatGeminiError(fallbackErr);

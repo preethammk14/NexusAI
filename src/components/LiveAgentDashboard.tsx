@@ -503,11 +503,18 @@ export function LiveAgentDashboard({
               ? 'Stage Failed (Checkpoint Preserved)'
               : 'Queued';
 
+  const hasExpiredLease = Boolean(
+    isActiveRun &&
+      session.leaseExpiresAt &&
+      new Date(session.leaseExpiresAt).getTime() + 15000 < nowMs
+  );
+
   const canResume =
     session.status === 'PAUSED' ||
     session.status === 'CANCELLED' ||
     session.status === 'NEEDS_REVIEW' ||
-    (session.status === 'FAILED' && completedCount > 0);
+    (session.status === 'FAILED' && completedCount > 0) ||
+    hasExpiredLease;
 
   const canRetryFailed = session.status === 'FAILED';
 
